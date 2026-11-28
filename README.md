@@ -73,7 +73,12 @@ the main edition, with Translate PDF and the internet permission. A listing in t
 repository is planned; the builds are
 [reproducible](https://f-droid.org/docs/Reproducible_Builds/) for that.
 
-## What's new in 4.0.0
+## What's new in 4.0.1
+
+The optional **Usugami watermark** writes the word as the app's banners do, in the logo's deep
+purple, with the app's logo to its right. The opacity slider fades both together.
+
+4.0.0, earlier the same day, brought:
 
 - **Translate PDF**, in Usugami.apk: a new tool under Convert from PDF that makes a copy of a PDF
   in another language, on your phone, with Google's ML Kit. Usugami works out the PDF's language
@@ -96,7 +101,7 @@ repository is planned; the builds are
   code still opens no connection, and your files never leave your phone. Usugami Lite and Usugami
   OCR still have no internet permission and no Google code.
 
-3.0.1, a week before: the About screen writes the app's name with its trademark sign: Usugami™
+3.0.1, a week before that: the About screen writes the app's name with its trademark sign: Usugami™
 (Usugami™ Lite and Usugami™ OCR in those editions).
 
 3.0.0, the day before that, brought **a new look.** Usugami now looks like the thin paper it is
@@ -725,9 +730,10 @@ old "PDFer".
   whose pages join the images there, and a scan still going on comes back instead of a new one
   starting.
 - **Usugami watermark**, off unless you turn it on: to support the app, the switch at the top of the
-  result screen, above Open, Share and Save, puts the word "Usugami" in the bottom-right corner of
-  every page of the PDFs just made, small and light grey unless you change it, upright and in the
-  corner you see, also on turned or cropped pages. Turn it off and the mark comes off those same
+  result screen, above Open, Share and Save, puts the word "Usugami", as the app's banners write it
+  in its deep purple, with the app's logo to its right, in the bottom-right corner of every page of
+  the PDFs just made, small and faint unless you change it, upright and in the corner you see,
+  also on turned or cropped pages. Turn it off and the mark comes off those same
   PDFs, without making them again. The arrow on the switch opens **Size** (from barely visible up to
   half the page's width) and **Opacity** (from faint to solid) sliders, with a live preview. Usugami
   remembers the switch and the sliders, so once it's on, every PDF you make gets the mark until you
@@ -1276,9 +1282,9 @@ changes how you install Usugami, this page will be updated.
 
 Not unless you turn it on. The **Usugami watermark** switch at the top of the result screen, above
 Open, Share and Save, is off at first. If you'd like to support Usugami, turn it on: a small
-"Usugami" goes in the bottom-right corner of each page, and the arrow on the switch sets its size
-and opacity. Turn it off again and the mark comes off the PDFs you just made; Usugami remembers
-your choice. This is separate from **Add watermark**, which writes your own text across the pages.
+"Usugami" with the app's logo goes in the bottom-right corner of each page, and the arrow on the
+switch sets its size and opacity. Turn it off again and the mark comes off the PDFs you just made;
+Usugami remembers your choice. This is separate from **Add watermark**, which writes your own text across the pages.
 
 The mark is drawn, not written as text, so it doesn't turn up when you search or copy the PDF's
 text. A digitally signed PDF keeps its signatures: the mark is added after the signed part, as
