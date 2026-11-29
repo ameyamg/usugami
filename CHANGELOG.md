@@ -6,6 +6,21 @@ All notable changes to Usugami are listed here. The format is based on
 
 ## [Unreleased]
 
+## [4.0.2] - 2026-11-29
+
+### Fixed
+
+- **Scan document, after Start over:** the next scan no longer skips the crop screen and Filters.
+  Once a scan from Home had been made into a PDF and **Start over** had emptied Images to PDF, the
+  images picked there with **Photos** or **Files** were added as they were, straight onto the pages
+  screen; they were only scanned again after going back to Home and tapping Upload images. Now
+  they are a scan like the first: cropped one after another, then given their looks on Filters,
+  and **Save** puts them on the pages screen. The same goes once every page of a scan has been
+  removed there, and it lasts until Images to PDF is left for Home. Take photo there started a scan
+  before too. Images picked while the screen has pages still join them as they are, and so do all
+  images picked in Images to PDF when it was opened from its own row on Home, with its shortcut or
+  by images shared to Usugami.
+
 ## [4.0.1] - 2026-11-28
 
 ### Changed
@@ -1195,7 +1210,8 @@ Private test build, named PDFer (package `com.nathan.pdfer`), not published.
 - Open, Share, Save to Downloads, or Save as… to any folder.
 - No internet permission: nothing is uploaded.
 
-[Unreleased]: https://github.com/Nath-Goa/usugami/compare/v4.0.1...HEAD
+[Unreleased]: https://github.com/Nath-Goa/usugami/compare/v4.0.2...HEAD
+[4.0.2]: https://github.com/Nath-Goa/usugami/compare/v4.0.1...v4.0.2
 [4.0.1]: https://github.com/Nath-Goa/usugami/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/Nath-Goa/usugami/compare/v3.0.1...v4.0.0
 [3.0.1]: https://github.com/Nath-Goa/usugami/compare/v3.0.0...v3.0.1
