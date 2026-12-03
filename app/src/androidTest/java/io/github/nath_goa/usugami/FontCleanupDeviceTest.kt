@@ -1,0 +1,772 @@
+package io.github.nath_goa.usugami
+
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import androidx.core.graphics.createBitmap
+import androidx.test.platform.app.InstrumentationRegistry
+import com.tom_roush.fontbox.ttf.TTFParser
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSFloat
+import com.tom_roush.pdfbox.cos.COSInteger
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNumber
+import com.tom_roush.pdfbox.cos.COSObject
+import com.tom_roush.pdfbox.cos.COSStream
+import com.tom_roush.pdfbox.cos.COSString
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
+import com.tom_roush.pdfbox.pdmodel.font.PDFontFactory
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.rendering.PDFRenderer
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import io.github.nath_goa.usugami.data.FontCleanup
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
+
+/**
+ * FontCleanup: fonts forget the letters only the pages that go showed (their /ToUnicode map, their
+ * widths and names, their glyphs where a code leads to its glyph beyond doubt), while every page
+ * that stays looks and copies out as before; fonts not fully understood, and every font when a page
+ * that stays can't be read, are left whole. The PDFs are made here with PDFBox, but for
+ * libreoffice-letter.pdf (LibreOffice Writer's own: page 1 says 山田太郎 様, page 2 太郎).
+ */
+class FontCleanupDeviceTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val dir = File(context.cacheDir, "font-cleanup").apply { mkdirs() }
+
+    init {
+        PDFBoxResourceLoader.init(context)
+    }
+
+    /** A plain TrueType font of the phone's own (static: no variations), whole. */
+    private fun ttf(): File {
+        val file = listOf("NotoSerif-Regular.ttf", "CutiveMono.ttf", "ComingSoon.ttf").map { File("/system/fonts", it) }.firstOrNull { it.isFile }
+        assumeTrue("No plain TrueType font on this phone", file != null)
+        return file!!
+    }
+
+    // ---- Making PDFs ----
+
+    private fun name(name: String): COSName = COSName.getPDFName(name)
+
+    private fun dict(vararg entries: Pair<String, COSBase>) = COSDictionary().apply { for ((key, value) in entries) setItem(name(key), value) }
+
+    private fun array(vararg items: Any) = COSArray().apply {
+        for (item in items) {
+            add(
+                when (item) {
+                    is Int -> COSInteger.get(item.toLong())
+                    is Float -> COSFloat(item)
+                    is String -> name(item)
+                    else -> item as COSBase
+                },
+            )
+        }
+    }
+
+    private fun stream(doc: PDDocument, content: ByteArray, vararg entries: Pair<String, COSBase>): COSStream = doc.document.createCOSStream().apply {
+        for ((key, value) in entries) setItem(name(key), value)
+        createOutputStream(COSName.FLATE_DECODE).use { it.write(content) }
+    }
+
+    private fun stream(doc: PDDocument, content: String, vararg entries: Pair<String, COSBase>) = stream(doc, content.toByteArray(Charsets.ISO_8859_1), *entries)
+
+    /** Adds an A4 page drawn by [content] with [resources]. */
+    private fun page(doc: PDDocument, resources: COSDictionary, content: String) {
+        doc.addPage(
+            PDPage(PDRectangle.A4).apply {
+                cosObject.setItem(COSName.RESOURCES, resources)
+                cosObject.setItem(COSName.CONTENTS, stream(doc, content))
+            },
+        )
+    }
+
+    /**
+     * The phone's TrueType font as a composite font of [doc], cut down to the letters used when [doc]
+     * is saved: PDFBox does that for a font a content stream of its own sets (here one of no page).
+     */
+    private fun subsetFont(doc: PDDocument): PDType0Font = PDType0Font.load(doc, ttf()).also { font ->
+        PDPageContentStream(doc, PDPage()).use { it.setFont(font, 10f) }
+    }
+
+    /** [text] as [font] has it in a content stream, its letters kept when the font is cut down to those used. */
+    private fun shown(font: PDType0Font, text: String): String {
+        text.codePoints().forEach(font::addToSubset)
+        return font.encode(text).joinToString("", "<", ">") { "%02X".format(it) }
+    }
+
+    /** Helvetica, as a dictionary of this document's own. */
+    private fun helvetica() = dict("Type" to COSName.FONT, "Subtype" to COSName.TYPE1, "BaseFont" to name("Helvetica"), "Encoding" to COSName.WIN_ANSI_ENCODING)
+
+    /** Two pages sharing a font cut down to the letters used (a composite font, each code a glyph): "Wolfgang Tifflinger", then "gnome". */
+    private fun sharedFont(name: String): File = File(dir, name).also { file ->
+        PDDocument().use { doc ->
+            val font = subsetFont(doc)
+            val resources = dict("Font" to dict("F1" to font.cosObject))
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td ${shown(font, "Wolfgang Tifflinger")} Tj ET")
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td ${shown(font, "gnome")} Tj ET")
+            doc.save(file)
+        }
+    }
+
+    /** [source] after FontCleanup.forget with the pages [going] going and the others staying, saved as [name]. */
+    private fun forget(source: File, name: String, going: Set<Int>): File = File(dir, name).also { out ->
+        PDDocument.load(source).use { doc ->
+            val pages = doc.pages.toList()
+            FontCleanup.forget(doc, pages.filterIndexed { i, _ -> i !in going }, pages.filterIndexed { i, _ -> i in going })
+            doc.save(out)
+        }
+    }
+
+    // ---- Looking at PDFs ----
+
+    private fun COSBase?.resolved(): COSBase? = if (this is COSObject) `object` else this
+
+    /** Every font a page can set in [doc] (not the fonts inside composite fonts). */
+    private fun fontsOf(doc: PDDocument): List<COSDictionary> {
+        val fonts = ArrayList<COSDictionary>()
+        val seen = Collections.newSetFromMap(IdentityHashMap<COSBase, Boolean>())
+        val pending = ArrayDeque<COSBase>()
+        pending += doc.document.trailer
+        while (pending.isNotEmpty()) {
+            val item = pending.removeLast().resolved() ?: continue
+            if (!seen.add(item)) continue
+            when (item) {
+                is COSArray -> item.forEach { pending += it }
+                is COSDictionary -> {
+                    if (item !is COSStream && item.getCOSName(COSName.TYPE) == COSName.FONT &&
+                        item.getCOSName(COSName.SUBTYPE) != COSName.CID_FONT_TYPE2 && item.getCOSName(COSName.SUBTYPE) != COSName.CID_FONT_TYPE0
+                    ) {
+                        fonts += item
+                    }
+                    item.values.forEach { pending += it }
+                }
+                else -> Unit
+            }
+        }
+        return fonts
+    }
+
+    private fun bytes(stream: COSStream): ByteArray = stream.createInputStream().use { it.readBytes() }
+
+    private fun descendantOf(font: COSDictionary) = (font.getDictionaryObject(COSName.DESCENDANT_FONTS) as COSArray).getObject(0) as COSDictionary
+
+    /** The font program of [font] (its FontFile2), or null. */
+    private fun program(font: COSDictionary): ByteArray? {
+        val holder = if (font.getCOSName(COSName.SUBTYPE) == COSName.TYPE0) descendantOf(font) else font
+        val descriptor = holder.getDictionaryObject(COSName.FONT_DESC) as? COSDictionary ?: return null
+        return (descriptor.getDictionaryObject(COSName.FONT_FILE2) as? COSStream)?.let(::bytes)
+    }
+
+    /** The CIDs a composite font's descendant gives widths to in /W. */
+    private fun widthCids(descendant: COSDictionary): Set<Int> {
+        val cids = HashSet<Int>()
+        val w = descendant.getDictionaryObject(COSName.W) as COSArray
+        var i = 0
+        while (i < w.size()) {
+            val first = (w.getObject(i) as COSNumber).intValue()
+            val next = w.getObject(i + 1)
+            if (next is COSArray) {
+                for (k in 0 until next.size()) cids += first + k
+                i += 2
+            } else {
+                for (cid in first..(next as COSNumber).intValue()) cids += cid
+                i += 3
+            }
+        }
+        return cids
+    }
+
+    /** The CIDs a composite font's descendant leads to a glyph in its /CIDToGIDMap. */
+    private fun mappedCids(descendant: COSDictionary): Set<Int> {
+        val table = bytes(descendant.getDictionaryObject(COSName.CID_TO_GID_MAP) as COSStream)
+        return (0 until table.size / 2).filter { (table[2 * it].toInt() or table[2 * it + 1].toInt()) != 0 }.toSet()
+    }
+
+    /**
+     * The letters the phone's font has as the glyphs [gids], each once, in order, spaces left out. A
+     * composite font PDFBox cuts down keeps the whole font's glyph numbers as its CIDs.
+     */
+    private fun lettersOfGlyphs(gids: Collection<Int>): String {
+        val letterOf = HashMap<Int, Char>()
+        TTFParser().parse(ttf()).use { font ->
+            val lookup = font.getUnicodeCmapLookup()
+            for (c in 0x20..0x7E) lookup.getGlyphId(c).takeIf { it != 0 }?.let { letterOf.putIfAbsent(it, c.toChar()) }
+        }
+        return sorted(gids.mapNotNull { letterOf[it] }.joinToString(""))
+    }
+
+    private fun map(font: COSDictionary): ByteArray? = (font.getDictionaryObject(COSName.TO_UNICODE) as? COSStream)?.let(::bytes)
+
+    /** The letters [font]'s /ToUnicode map gives, each once, in order, spaces left out; null without a map. */
+    private fun letters(font: COSDictionary): String? {
+        val text = String(map(font) ?: return null, Charsets.ISO_8859_1)
+        fun utf16(hex: String) = String(ByteArray(hex.length / 2) { hex.substring(2 * it, 2 * it + 2).toInt(16).toByte() }, Charsets.UTF_16BE)
+        val out = StringBuilder()
+        for (section in Regex("beginbfchar([\\s\\S]*?)endbfchar").findAll(text)) {
+            for (entry in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(section.groupValues[1])) out.append(utf16(entry.groupValues[2]))
+        }
+        for (section in Regex("beginbfrange([\\s\\S]*?)endbfrange").findAll(text)) {
+            for (entry in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*(?:<([0-9A-Fa-f]+)>|\\[([^\\]]*)\\])").findAll(section.groupValues[1])) {
+                val (low, high, first, listed) = entry.destructured
+                if (first.isEmpty()) {
+                    Regex("<([0-9A-Fa-f]+)>").findAll(listed).forEach { out.append(utf16(it.groupValues[1])) }
+                } else {
+                    for (k in 0..(high.toInt(16) - low.toInt(16))) out.append(utf16(first.dropLast(2) + "%02X".format(first.takeLast(2).toInt(16) + k)))
+                }
+            }
+        }
+        return out.filterNot(Char::isWhitespace).toSortedSet().joinToString("")
+    }
+
+    /** The letters of [text], each once, in order, spaces left out. */
+    private fun sorted(text: String) = text.filterNot(Char::isWhitespace).toSortedSet().joinToString("")
+
+    /** A TrueType program's glyphs and those with an outline; and whether its checksum is right. */
+    private class Glyphs(private val program: ByteArray) {
+        private fun u16(at: Int) = ((program[at].toInt() and 0xFF) shl 8) or (program[at + 1].toInt() and 0xFF)
+        private fun u32(at: Int) = (u16(at).toLong() shl 16) or u16(at + 2).toLong()
+        private fun table(tag: String): Int = (0 until u16(4)).map { 12 + 16 * it }
+            .first { String(program, it, 4, Charsets.ISO_8859_1) == tag }.let { u32(it + 8).toInt() }
+
+        val count = u16(table("maxp") + 4)
+        private val long = u16(table("head") + 50) == 1
+        private fun start(gid: Int) = if (long) u32(table("loca") + 4 * gid) else 2L * u16(table("loca") + 2 * gid)
+        val outlined = (0 until count).count { start(it + 1) > start(it) }
+        val sound = (0 until program.size / 4).fold(0L) { sum, i -> (sum + u32(4 * i)) and 0xFFFFFFFFL } == 0xB1B0AFBAL
+    }
+
+    /** Page [index] of [file] as Android draws it, 2 pixels a point, on white. */
+    private fun render(file: File, index: Int): IntArray = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+        PdfRenderer(descriptor).use { renderer ->
+            renderer.openPage(index).use { page ->
+                val bitmap = createBitmap(page.width * 2, page.height * 2).apply { eraseColor(Color.WHITE) }
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                IntArray(bitmap.width * bitmap.height).also { bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height) }
+            }
+        }
+    }
+
+    private fun text(file: File, index: Int): String = PDDocument.load(file).use { doc ->
+        PDFTextStripper().apply {
+            startPage = index + 1
+            endPage = index + 1
+        }.getText(doc)
+    }
+
+    /** Page [index] of [after] (of [before], at [was]) looks pixel for pixel and copies out as before. */
+    private fun assertSamePage(before: File, after: File, index: Int, was: Int = index) {
+        val drawn = render(before, was)
+        assertTrue("Page ${was + 1} shows something to begin with", drawn.any { it != Color.WHITE })
+        assertTrue("Page ${index + 1} of ${after.name} looks as before", drawn.contentEquals(render(after, index)))
+        assertEquals("Page ${index + 1} of ${after.name} copies out as before", text(before, was), text(after, index))
+    }
+
+    // ---- The tests ----
+
+    @Test fun aCompositeFontForgetsTheLettersOnlyThePageThatGoesShowed() {
+        val source = sharedFont("shared-font.pdf")
+        val (whole, wholeLetters) = PDDocument.load(source).use { doc -> fontsOf(doc).single().let { Glyphs(program(it)!!) to letters(it)!! } }
+        assertEquals("The map has every letter to begin with", sorted("Wolfgang Tifflinger gnome"), wholeLetters)
+        PDDocument.load(source).use { doc ->
+            assertEquals("So do the widths, by the glyphs' numbers", wholeLetters, lettersOfGlyphs(widthCids(descendantOf(fontsOf(doc).single()))))
+        }
+
+        val result = forget(source, "shared-font-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            assertEquals("The map has the letters of the page that stays, and no other", "egmno", letters(font))
+            val glyphs = Glyphs(program(font)!!)
+            assertTrue("Only the glyphs of g, n, o, m, e and the one for no letter keep an outline: ${glyphs.outlined} of ${whole.outlined}", glyphs.outlined <= 6 && glyphs.outlined < whole.outlined)
+            assertTrue("The program keeps its glyph numbers and its checksum is right", glyphs.count == whole.count && glyphs.sound)
+            assertEquals("The widths are of those letters only", "egmno", lettersOfGlyphs(widthCids(descendantOf(font))))
+            assertEquals("And so is the glyph map", "egmno", lettersOfGlyphs(mappedCids(descendantOf(font))))
+        }
+        assertSamePage(source, result, 1)
+        assertTrue(text(result, 1).contains("gnome"))
+    }
+
+    @Test fun libreOfficesOwnOneByteFontForgetsTheLettersOnlyThePageThatGoesShowed() {
+        val source = File(dir, "libreoffice-letter.pdf")
+        instrumentation.context.assets.open("libreoffice-letter.pdf").use { input -> source.outputStream().use(input::copyTo) }
+        PDDocument.load(source).use { doc -> assertEquals("The map spells the name to begin with", sorted("山田太郎様"), letters(fontsOf(doc).single())) }
+
+        val result = forget(source, "libreoffice-letter-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            assertEquals("The map has the two letters page 2 shows", sorted("太郎"), letters(font))
+            val glyphs = Glyphs(program(font)!!)
+            assertTrue("The other glyphs are blank: ${glyphs.outlined} of ${glyphs.count} left", glyphs.outlined <= 3 && glyphs.sound)
+            val widths = (font.getDictionaryObject(COSName.WIDTHS) as COSArray).map { (it.resolved() as COSNumber).floatValue() }
+            assertTrue("The widths of the letters gone are gone: $widths", widths.count { it == 0f } >= 3)
+        }
+        assertSamePage(source, result, 1)
+        assertEquals("太郎", text(result, 1).filterNot(Char::isWhitespace))
+    }
+
+    @Test fun aFontNoPageThatStaysShowsTextWithIsEmptied() {
+        // As ReportLab lists fonts: every page has the same list, also of fonts only one page uses.
+        val source = File(dir, "listed-font.pdf")
+        PDDocument().use { doc ->
+            val own = subsetFont(doc)
+            val shared = dict("Font" to dict("F1" to helvetica(), "F2" to own.cosObject))
+            page(doc, shared, "BT /F1 12 Tf 72 760 Td (Account holder:) Tj ET BT /F2 16 Tf 72 720 Td ${shown(own, "Wolfgang Tifflinger")} Tj ET")
+            page(doc, shared, "BT /F1 12 Tf 72 760 Td (General terms that everybody may read.) Tj ET")
+            doc.save(source)
+        }
+        PDDocument.load(source).use { doc -> assertEquals("A font program to begin with", 1, fontsOf(doc).count { program(it) != null }) }
+
+        val result = forget(source, "listed-font-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val fonts = fontsOf(doc)
+            assertEquals(2, fonts.size)
+            assertTrue("No font program and no map left: plain fonts only", fonts.all { program(it) == null && map(it) == null && it.getCOSName(COSName.BASE_FONT)?.name == "Helvetica" })
+        }
+        assertSamePage(source, result, 1)
+
+        // The same font in the form's own list, there without /Type (PDFBox and pdf.js don't need it):
+        // a viewer may draw a field of a page that stays with it, so it stays whole.
+        val inForm = File(dir, "form-font.pdf")
+        val ownOf = { doc: PDDocument -> ((doc.getPage(0).cosObject.getDictionaryObject(COSName.RESOURCES) as COSDictionary).getDictionaryObject(COSName.FONT) as COSDictionary).getDictionaryObject(name("F2")) as COSDictionary }
+        PDDocument.load(source).use { doc ->
+            val own = ownOf(doc)
+            own.removeItem(COSName.TYPE)
+            doc.documentCatalog.cosObject.setItem(COSName.ACRO_FORM, dict("Fields" to COSArray(), "DR" to dict("Font" to dict("F2" to own))))
+            doc.save(inForm)
+        }
+        val (map, program) = PDDocument.load(inForm).use { doc -> ownOf(doc).let { map(it)!! to program(it)!! } }
+        PDDocument.load(forget(inForm, "form-font-forgotten.pdf", going = setOf(0))).use { doc ->
+            assertArrayEquals("The form's font keeps its map", map, map(ownOf(doc)))
+            assertArrayEquals("And its program", program, program(ownOf(doc)))
+        }
+    }
+
+    @Test fun aFontAPageThatStaysNamesPOrParentIsStillThatPagesFont() {
+        // Names a PDF's maker chose for a font. Elsewhere /P and /Parent lead up to a page or a
+        // field: here they are the way to the font the page's text is in.
+        val source = File(dir, "named-p.pdf")
+        val texts = listOf("Wolfgang Tifflinger", "Terms for all", "Read them well")
+        PDDocument().use { doc ->
+            val own = subsetFont(doc)
+            for ((i, key) in listOf("F2", "P", "Parent").withIndex()) {
+                page(doc, dict("Font" to dict(key to own.cosObject)), "BT /$key 16 Tf 72 720 Td ${shown(own, texts[i])} Tj ET")
+            }
+            doc.save(source)
+        }
+
+        val result = forget(source, "named-p-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            assertNotNull("The font program is still there", program(font))
+            assertEquals("The map has the letters pages 2 and 3 show, and no other", sorted(texts[1] + texts[2]), letters(font))
+        }
+        assertSamePage(source, result, 1)
+        assertSamePage(source, result, 2)
+    }
+
+    @Test fun aType3FontKeepsTheDrawingsOfTheGlyphsAPageThatStaysShows() {
+        val source = File(dir, "type3.pdf")
+        PDDocument().use { doc ->
+            fun proc(letter: Char) = stream(doc, "500 0 0 0 500 700 d1 0 0 500 700 re f % SECRET$letter")
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to array(0, 0, 500, 700), "FontMatrix" to array(0.001f, 0, 0, 0.001f, 0, 0),
+                "CharProcs" to dict("a" to proc('a'), "b" to proc('b'), "c" to proc('c')),
+                "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(97, "a", "b", "c")),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(99), "Widths" to array(500, 500, 500), "Resources" to COSDictionary(),
+            )
+            val shared = dict("Font" to dict("T3" to type3))
+            for (text in listOf("abcab", "aa")) page(doc, shared, "BT /T3 20 Tf 72 700 Td ($text) Tj ET")
+            doc.save(source)
+        }
+
+        val result = forget(source, "type3-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            val procs = font.getDictionaryObject(COSName.CHAR_PROCS) as COSDictionary
+            val drawings = procs.keySet().associate { it.name to String(bytes(procs.getDictionaryObject(it) as COSStream), Charsets.ISO_8859_1) }
+            assertTrue("a's drawing stays, b's and c's are gone: $drawings", "SECRETa" in drawings.getValue("a") && drawings.values.none { "SECRETb" in it || "SECRETc" in it })
+            assertEquals("Their widths too", listOf(500f, 0f, 0f), (font.getDictionaryObject(COSName.WIDTHS) as COSArray).map { (it.resolved() as COSNumber).floatValue() })
+            val differences = ((font.getDictionaryObject(COSName.ENCODING) as COSDictionary).getDictionaryObject(COSName.DIFFERENCES) as COSArray)
+                .map { item -> item.resolved().let { if (it is COSName) "/${it.name}" else (it as COSNumber).intValue().toString() } }
+            assertEquals("And their names, each code still listed", listOf("97", "/a", "/.notdef", "/.notdef"), differences)
+        }
+        assertSamePage(source, result, 1)
+    }
+
+    /**
+     * A font is not left for a viewer to read another way. pdf.js takes a font without /BaseEncoding
+     * whose /Differences list is empty for one with no encoding, and an empty /ToUnicode map for
+     * none: the code only page 1 shows (Ø) stays listed, as /.notdef, and the map that lists only it
+     * keeps it, giving no letter (U+FFFD). It takes widths that are all one for a fixed-pitch font's, and draws one that isn't
+     * embedded so: page 2 shows only digits (the font has no other letters but Ø), and the widths
+     * stay. So does the /W of a composite font whose CIDs left would all take its /DW.
+     */
+    @Test fun aFontIsNotLeftForAViewerToReadAnotherWay() {
+        val source = File(dir, "custom-sans.pdf")
+        PDDocument().use { doc ->
+            val descriptor = dict(
+                "Type" to COSName.FONT_DESC, "FontName" to name("MyCustomSans"), "Flags" to COSInteger.get(32), "FontBBox" to array(-166, -225, 1000, 931),
+                "ItalicAngle" to COSInteger.ZERO, "Ascent" to COSInteger.get(718), "Descent" to COSInteger.get(-207), "CapHeight" to COSInteger.get(718), "StemV" to COSInteger.get(88),
+            )
+            val font = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TRUE_TYPE, "BaseFont" to name("MyCustomSans"), "FontDescriptor" to descriptor,
+                "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(128, "Oslash")),
+                "FirstChar" to COSInteger.get(48), "LastChar" to COSInteger.get(128), "Widths" to array(*Array(81) { if (it < 10) 556 else if (it == 80) 778 else 0 }),
+                "ToUnicode" to stream(doc, "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Custom def 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <80> <00D8> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end"),
+            )
+            val resources = dict("Font" to dict("F1" to font))
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td <80> Tj ET")
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td (123) Tj ET")
+            doc.save(source)
+        }
+        val widths = PDDocument.load(source).use { doc -> (fontsOf(doc).single().getDictionaryObject(COSName.WIDTHS) as COSArray).map { w -> (w.resolved() as COSNumber).intValue() } }
+
+        val result = forget(source, "custom-sans-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            val differences = ((font.getDictionaryObject(COSName.ENCODING) as COSDictionary).getDictionaryObject(COSName.DIFFERENCES) as COSArray)
+                .map { item -> item.resolved().let { if (it is COSName) "/${it.name}" else (it as COSNumber).intValue().toString() } }
+            assertEquals("The code stays listed, without its name", listOf("128", "/.notdef"), differences)
+            assertEquals("The map gives its code no letter", "\uFFFD", PDFontFactory.createFont(font).toUnicode(0x80))
+            assertEquals("And no other", "\uFFFD", letters(font))
+            assertEquals("The widths stay", widths, (font.getDictionaryObject(COSName.WIDTHS) as COSArray).map { (it.resolved() as COSNumber).intValue() })
+        }
+        assertSamePage(source, result, 1)
+
+        // A composite font: page 1 shows "Wolfgang", page 2 "ooo", and /DW is o's width.
+        val composite = File(dir, "dw.pdf")
+        PDDocument().use { doc ->
+            val font = subsetFont(doc)
+            val resources = dict("Font" to dict("F1" to font.cosObject))
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td ${shown(font, "Wolfgang")} Tj ET")
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td ${shown(font, "ooo")} Tj ET")
+            doc.save(composite)
+        }
+        val dw = File(dir, "dw-o.pdf")
+        val w = PDDocument.load(composite).use { doc ->
+            val (o, big) = TTFParser().parse(ttf()).use { font -> font.getUnicodeCmapLookup().let { it.getGlyphId('o'.code) to it.getGlyphId('W'.code) } }
+            descendantOf(fontsOf(doc).single()).apply {
+                setItem(COSName.DW, COSInteger.get(500))
+                setItem(COSName.W, array(o, array(500), big, array(900)))
+            }
+            doc.save(dw)
+            listOf(o, 500, big, 900)
+        }
+        PDDocument.load(forget(dw, "dw-forgotten.pdf", going = setOf(0))).use { doc ->
+            val list = descendantOf(fontsOf(doc).single()).getDictionaryObject(COSName.W) as COSArray
+            assertEquals("The composite font's /W stays whole", w, (0 until list.size()).map { (list.getObject(it) as? COSArray)?.let { one -> (one.getObject(0) as COSNumber).intValue() } ?: (list.getObject(it) as COSNumber).intValue() })
+        }
+    }
+
+    /**
+     * Helvetica, not embedded, its /Differences giving each letter the name WinAnsi gives it, with
+     * widths of its own: PDFBox takes it for the standard Helvetica only while each name is the
+     * encoding's, and otherwise draws each glyph as wide as /Widths says. Its names stay.
+     */
+    @Test fun aStandardFontThatIsNotEmbeddedKeepsItsGlyphNames() {
+        val source = File(dir, "standard-names.pdf")
+        PDDocument().use { doc ->
+            val font = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE1, "BaseFont" to name("Helvetica"),
+                "Encoding" to dict("Type" to COSName.ENCODING, "BaseEncoding" to COSName.WIN_ANSI_ENCODING, "Differences" to array(65, *('A'..'Z').map(Char::toString).toTypedArray())),
+                "FirstChar" to COSInteger.get(65), "LastChar" to COSInteger.get(90), "Widths" to array(*Array(26) { 600 + 10 * it }),
+            )
+            val resources = dict("Font" to dict("F1" to font))
+            page(doc, resources, "BT /F1 40 Tf 72 700 Td (XYZ) Tj ET")
+            page(doc, resources, "BT /F1 40 Tf 72 700 Td (KEEP) Tj ET")
+            doc.save(source)
+        }
+        fun names(font: COSDictionary) = ((font.getDictionaryObject(COSName.ENCODING) as COSDictionary).getDictionaryObject(COSName.DIFFERENCES) as COSArray).map { it.resolved().toString() }
+        fun drawn(file: File) = PDDocument.load(file).use { doc ->
+            PDFRenderer(doc).renderImage(1, 2f).let { IntArray(it.width * it.height).also { pixels -> it.getPixels(pixels, 0, it.width, 0, 0, it.width, it.height) } }
+        }
+        val before = PDDocument.load(source).use { doc -> names(fontsOf(doc).single()) }
+
+        val result = forget(source, "standard-names-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).single()
+            assertEquals("The names stay as they were", before, names(font))
+            assertTrue("PDFBox still takes the font for Helvetica", PDType1Font(font).isStandard14)
+            val widths = (font.getDictionaryObject(COSName.WIDTHS) as COSArray).map { (it.resolved() as COSNumber).intValue() }
+            assertEquals("The widths of X, Y and Z go all the same", listOf(0, 0, 0), widths.takeLast(3))
+        }
+        assertTrue("PDFBox draws page 2 as before", drawn(source).contentEquals(drawn(result)))
+        assertSamePage(source, result, 1)
+    }
+
+    /**
+     * A map nested deeper than PDFBox reads (it reads an array in an array by calling itself), in a
+     * font both pages show: the font stays whole, and nothing fails.
+     */
+    @Test fun aMapNestedTooDeepLeavesTheFontWhole() {
+        val source = File(dir, "deep-map.pdf")
+        PDDocument().use { doc ->
+            val font = helvetica().apply { setItem(COSName.TO_UNICODE, stream(doc, "/CIDInit /ProcSet findresource begin\n" + "[".repeat(300_000))) }
+            val resources = dict("Font" to dict("F1" to font))
+            page(doc, resources, "BT /F1 12 Tf 72 700 Td (Secret) Tj ET")
+            page(doc, resources, "BT /F1 12 Tf 72 700 Td (Kept) Tj ET")
+            doc.save(source)
+        }
+        val map = PDDocument.load(source).use { doc -> map(fontsOf(doc).single())!! }
+        val result = forget(source, "deep-map-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc -> assertArrayEquals("The map stays whole", map, map(fontsOf(doc).single())) }
+    }
+
+    /**
+     * A text field on the page that stays, its look drawn with a font named in the look's own
+     * resources (as pdf-lib makes one), not in the form's: a viewer draws the field again with it,
+     * once a value is typed, and pdf.js looks for it there. That font stays whole, though only page
+     * 1 shows the other letters with it.
+     */
+    @Test fun theFontAFieldIsDrawnWithStaysWhole() {
+        val source = File(dir, "field-font.pdf")
+        PDDocument().use { doc ->
+            val font = subsetFont(doc)
+            page(doc, dict("Font" to dict("F1" to font.cosObject)), "BT /F1 20 Tf 72 700 Td ${shown(font, "Wolfgang Tifflinger")} Tj ET")
+            page(doc, dict("Font" to dict("F2" to helvetica())), "BT /F2 12 Tf 72 700 Td (Name:) Tj ET")
+            val look = stream(
+                doc, "/Tx BMC BT /F1 12 Tf 2 4 Td ${shown(font, "gnome")} Tj ET EMC",
+                "Type" to COSName.XOBJECT, "Subtype" to COSName.FORM, "BBox" to array(0, 0, 200, 20), "Resources" to dict("Font" to dict("F1" to font.cosObject)),
+            )
+            val field = dict(
+                "Type" to name("Annot"), "Subtype" to name("Widget"), "FT" to name("Tx"), "T" to COSString("name"), "V" to COSString("gnome"),
+                "DA" to COSString("/F1 12 Tf 0 g"), "Rect" to array(120, 695, 320, 715), "AP" to dict("N" to look),
+            )
+            doc.getPage(1).cosObject.setItem(COSName.ANNOTS, array(field))
+            doc.documentCatalog.cosObject.setItem(COSName.ACRO_FORM, dict("Fields" to array(field)))
+            doc.save(source)
+        }
+        val (map, program) = PDDocument.load(source).use { doc -> fontsOf(doc).first { program(it) != null }.let { map(it)!! to program(it)!! } }
+
+        val result = forget(source, "field-font-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc ->
+            val font = fontsOf(doc).first { program(it) != null }
+            assertArrayEquals("The field's font keeps its map", map, map(font))
+            assertArrayEquals("And its program", program, program(font))
+        }
+        assertSamePage(source, result, 1)
+    }
+
+    /**
+     * A PDF whose page 1 shows [going] and page 2 "WW" twice on each of 40 lines, the gap between
+     * them growing a quarter point a line, in the font [make] gives: its dictionary, how it writes
+     * text, and how wide "WW" is at 20 points.
+     */
+    private fun gaps(name: String, going: String, make: (PDDocument) -> Triple<COSDictionary, (String) -> String, Float>): File = File(dir, name).also { file ->
+        PDDocument().use { doc ->
+            val (font, write, wide) = make(doc)
+            val resources = dict("Font" to dict("F1" to font))
+            page(doc, resources, "BT /F1 20 Tf 72 700 Td ${write(going)} Tj ET")
+            page(doc, resources, (0 until 40).joinToString("\n") { "BT /F1 20 Tf 50 ${800 - 19 * it} Td ${write("WW")} Tj ${wide + 0.25f * (it + 1)} 0 Td ${write("WW")} Tj ET" })
+            doc.save(file)
+        }
+    }
+
+    @Test fun aPageThatStaysCopiesOutWithItsSpacesWhereTheyWere() {
+        // PDFBox copies out a space where a gap is wider than a part of the font's space. That width
+        // comes from the code that gives a space, else from code 32, else from the average of the
+        // widths. Only the page that goes shows a space: the space and the widths must stay all the same.
+        val composite = gaps("space-composite.pdf", "A B C") { doc ->
+            val font = subsetFont(doc)
+            Triple(font.cosObject, { text: String -> shown(font, text) }, font.getStringWidth("WW") / 1000 * 20)
+        }
+        val plain = gaps("space-plain.pdf", "A B C") { _ ->
+            // A TrueType font that isn't embedded, without a map: its space is as wide as /Widths says.
+            val descriptor = dict(
+                "Type" to COSName.FONT_DESC, "FontName" to name("Verdana"), "Flags" to COSInteger.get(32), "FontBBox" to array(-166, -225, 1000, 931),
+                "ItalicAngle" to COSInteger.ZERO, "Ascent" to COSInteger.get(718), "Descent" to COSInteger.get(-207), "CapHeight" to COSInteger.get(718), "StemV" to COSInteger.get(88),
+            )
+            val font = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TRUE_TYPE, "BaseFont" to name("Verdana"), "Encoding" to COSName.WIN_ANSI_ENCODING,
+                "FirstChar" to COSInteger.get(32), "LastChar" to COSInteger.get(126), "Widths" to array(352, *Array(94) { 556 }), "FontDescriptor" to descriptor,
+            )
+            Triple(font, { text: String -> "($text)" }, 2 * 556 * 20 / 1000f)
+        }
+        val type3 = gaps("space-type3.pdf", "ijkl") { doc ->
+            // A Type 3 font without a space, as TeX's bitmap fonts: the average of its widths is taken for one.
+            fun proc(width: Int) = stream(doc, "$width 0 0 0 $width 700 d1 0 0 ${width / 2} 700 re f")
+            val font = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to array(0, 0, 1000, 700), "FontMatrix" to array(0.001f, 0, 0, 0.001f, 0, 0),
+                "CharProcs" to dict("W" to proc(1000), "i" to proc(100), "j" to proc(100), "k" to proc(100), "l" to proc(100)),
+                "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(87, "W", 105, "i", "j", "k", "l")),
+                "FirstChar" to COSInteger.get(87), "LastChar" to COSInteger.get(108),
+                "Widths" to array(*Array(22) { if (it == 0) 1000 else if (it >= 18) 100 else 0 }), "Resources" to COSDictionary(),
+            )
+            Triple(font, { text: String -> "($text)" }, 40f)
+        }
+        for (source in listOf(composite, plain, type3)) {
+            val lines = text(source, 1).lines()
+            assertTrue("${source.name}: some gaps copy out as a space, some not", "WW WW" in lines && "WWWW" in lines)
+            val result = forget(source, source.name.replace(".pdf", "-forgotten.pdf"), going = setOf(0))
+            assertSamePage(source, result, 1)
+            // And the letters only page 1 showed are gone all the same.
+            PDDocument.load(result).use { doc ->
+                val font = fontsOf(doc).single()
+                when (source) {
+                    composite -> assertEquals("W", letters(font))
+                    plain -> assertEquals(listOf(352, 0, 0, 0), " ABC".map { ((font.getDictionaryObject(COSName.WIDTHS) as COSArray).getObject(it.code - 32) as COSNumber).intValue() })
+                    else -> {
+                        val procs = font.getDictionaryObject(COSName.CHAR_PROCS) as COSDictionary
+                        assertEquals("ijkl".map { "0 0 d0" }, "ijkl".map { String(bytes(procs.getDictionaryObject(name(it.toString())) as COSStream), Charsets.ISO_8859_1) })
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun fontsThatAreNotFullyUnderstoodAreLeftWhole() {
+        // A one-byte TrueType font with a named encoding (WinAnsi): which glyph a code leads to then
+        // goes by the letters' names and the program's Unicode table, as each viewer reads them. Its
+        // program stays byte for byte; the widths of the letters gone are gone.
+        val ttf = ttf().readBytes()
+        val winAnsi = File(dir, "winansi.pdf")
+        PDDocument().use { doc ->
+            val descriptor = dict(
+                "Type" to COSName.FONT_DESC, "FontName" to name("Serif"), "Flags" to COSInteger.get(32), "FontBBox" to array(-500, -300, 1300, 1000),
+                "ItalicAngle" to COSInteger.ZERO, "Ascent" to COSInteger.get(900), "Descent" to COSInteger.get(-250), "CapHeight" to COSInteger.get(700),
+                "StemV" to COSInteger.get(80), "FontFile2" to stream(doc, ttf, "Length1" to COSInteger.get(ttf.size.toLong())),
+            )
+            val font = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TRUE_TYPE, "BaseFont" to name("Serif"), "Encoding" to COSName.WIN_ANSI_ENCODING,
+                "FirstChar" to COSInteger.get(32), "LastChar" to COSInteger.get(126), "Widths" to array(*Array(95) { 556 }), "FontDescriptor" to descriptor,
+            )
+            for (text in listOf("Wolfgang Tifflinger", "gnome")) page(doc, dict("Font" to dict("F1" to font)), "BT /F1 20 Tf 72 700 Td ($text) Tj ET")
+            doc.save(winAnsi)
+        }
+        val cut = forget(winAnsi, "winansi-forgotten.pdf", going = setOf(0))
+        PDDocument.load(cut).use { doc ->
+            val font = fontsOf(doc).single()
+            assertArrayEquals("A TrueType program with a named encoding is the same, byte for byte", ttf, program(font))
+            val widths = (font.getDictionaryObject(COSName.WIDTHS) as COSArray).map { (it.resolved() as COSNumber).intValue() }
+            fun widthOf(c: Char) = widths[c.code - 32]
+            assertEquals("The widths of W, l, f... are gone, those of g, n, o, e and the space stay", "Wolfgang Tifflinger".map { if (it in "gnome ") 556 else 0 }, "Wolfgang Tifflinger".map(::widthOf))
+            assertEquals("So does m's, and those of letters no page shows", listOf(556, 556), listOf(widthOf('m'), widthOf('Z')))
+        }
+        assertSamePage(winAnsi, cut, 1)
+
+        // A composite font whose codes aren't its glyphs' numbers (another CMap): map and program as they were.
+        val source = sharedFont("another-cmap-source.pdf")
+        val otherCmap = File(dir, "another-cmap.pdf")
+        PDDocument.load(source).use { doc ->
+            fontsOf(doc).single().setItem(COSName.ENCODING, name("UniGB-UCS2-H"))
+            doc.save(otherCmap)
+        }
+        val (map, program) = PDDocument.load(otherCmap).use { doc -> fontsOf(doc).single().let { map(it)!! to program(it)!! } }
+        PDDocument.load(forget(otherCmap, "another-cmap-forgotten.pdf", going = setOf(0))).use { doc ->
+            val font = fontsOf(doc).single()
+            assertArrayEquals("Another CMap: the map is the same", map, map(font))
+            assertArrayEquals("Another CMap: the program is the same", program, program(font))
+        }
+    }
+
+    @Test fun aPageThatStaysAndCannotBeReadLeavesEveryFontWhole() {
+        // A page that stays with an operator the PDF format hasn't, too many numbers for one, or a
+        // name that leads nowhere: it might show any letter, so every font is as it was. Text a form
+        // shows with the font its page set is read, as is text a shading pattern's soft mask shows:
+        // the map keeps its letters, and loses the rest.
+        fun make(name: String, staying: String): File = File(dir, name).also { file ->
+            PDDocument().use { doc ->
+                val font = subsetFont(doc)
+                val form = stream(doc, "BT 72 600 Td ${shown(font, "gnome")} Tj ET", "Type" to COSName.XOBJECT, "Subtype" to COSName.FORM, "BBox" to array(0, 0, 595, 842))
+                // A shading pattern whose graphics state has a soft mask that shows text.
+                val mask = stream(
+                    doc, "BT /F1 20 Tf 72 600 Td ${shown(font, "gnome")} Tj ET", "Type" to COSName.XOBJECT, "Subtype" to COSName.FORM, "BBox" to array(0, 0, 595, 842),
+                    "Group" to dict("S" to name("Transparency"), "CS" to COSName.DEVICEGRAY),
+                )
+                val shading = dict(
+                    "ShadingType" to COSInteger.get(2), "ColorSpace" to COSName.DEVICEGRAY, "Coords" to array(0, 0, 595, 0),
+                    "Function" to dict("FunctionType" to COSInteger.get(2), "Domain" to array(0, 1), "C0" to array(0), "C1" to array(1), "N" to COSInteger.ONE),
+                )
+                val pattern = dict(
+                    "Type" to name("Pattern"), "PatternType" to COSInteger.get(2), "Shading" to shading,
+                    "ExtGState" to dict("SMask" to dict("Type" to name("Mask"), "S" to name("Luminosity"), "G" to mask)),
+                )
+                val shared = dict("Font" to dict("F1" to font.cosObject), "XObject" to dict("Fm" to form), "Pattern" to dict("Sh" to pattern))
+                page(doc, shared, "BT /F1 20 Tf 72 700 Td ${shown(font, "Wolfgang Tifflinger")} Tj ET")
+                page(doc, shared, staying.replace("GNOME", shown(font, "gnome")))
+                doc.save(file)
+            }
+        }
+        val plain = "BT /F1 20 Tf 72 700 Td GNOME Tj ET"
+        for ((name, staying) in listOf("unknown-operator" to "$plain 1 2 3 unknownop", "too-many-operands" to "$plain 0 0 0 0 rg", "nowhere" to "$plain /F9 Do")) {
+            val source = make("$name.pdf", staying)
+            val (map, program) = PDDocument.load(source).use { doc -> fontsOf(doc).single().let { map(it)!! to program(it)!! } }
+            PDDocument.load(forget(source, "$name-forgotten.pdf", going = setOf(0))).use { doc ->
+                val font = fontsOf(doc).single()
+                assertArrayEquals("$name: the map is the same", map, map(font))
+                assertArrayEquals("$name: the program is the same", program, program(font))
+            }
+        }
+        val form = make("form.pdf", "q BT /F1 20 Tf ET /Fm Do Q")
+        val result = forget(form, "form-forgotten.pdf", going = setOf(0))
+        PDDocument.load(result).use { doc -> assertEquals("A form drawn with the font its page set", "egmno", letters(fontsOf(doc).single())) }
+        assertSamePage(form, result, 1)
+        val shaded = make("shaded.pdf", "q /Pattern cs /Sh scn 0 0 595 842 re f Q")
+        PDDocument.load(forget(shaded, "shaded-forgotten.pdf", going = setOf(0))).use { doc ->
+            assertEquals("Text a shading pattern's soft mask shows", "egmno", letters(fontsOf(doc).single()))
+        }
+
+        // Stopping: what the check throws comes through as it is.
+        val stop = IllegalStateException("stopped")
+        PDDocument.load(form).use { doc ->
+            try {
+                FontCleanup.forget(doc, listOf(doc.getPage(1)), listOf(doc.getPage(0))) { throw stop }
+                fail("Not stopped")
+            } catch (e: IllegalStateException) {
+                assertSame(stop, e)
+            }
+        }
+    }
+
+    @Test fun aPartOfASplitForgetsWhatTheOtherPartsShowOnceItIsAFileOfItsOwn() {
+        val source = sharedFont("split-source.pdf")
+        val parts = PDDocument.load(source).use { whole ->
+            val font = fontsOf(whole).single()
+            val (map, program) = map(font)!! to program(font)!!
+            val parts = whole.pages.mapIndexed { index, page ->
+                File(dir, "split-part${index + 1}.pdf").also { file ->
+                    PDDocument().use { part ->
+                        val imported = part.importPage(page)
+                        // As Split makes a part, it holds the very fonts of the PDF it comes from:
+                        // changed in place, they would change for the other parts too.
+                        val fontOf = { p: PDPage -> ((p.cosObject.getDictionaryObject(COSName.RESOURCES) as COSDictionary).getDictionaryObject(COSName.FONT) as COSDictionary).getDictionaryObject(name("F1")) }
+                        assertSame(fontOf(page), fontOf(imported))
+                        // So the part is saved and read again first: then its fonts are its own.
+                        val saved = ByteArrayOutputStream().also { part.save(it) }.toByteArray()
+                        PDDocument.load(saved).use { own ->
+                            FontCleanup.forget(own, own.pages.toList(), emptyList(), everyFont = true)
+                            own.save(file)
+                        }
+                    }
+                }
+            }
+            assertArrayEquals("The PDF split keeps its map", map, map(font))
+            assertArrayEquals("And its program", program, program(font))
+            parts
+        }
+        for ((index, part) in parts.withIndex()) {
+            PDDocument.load(part).use { doc ->
+                assertEquals("Part ${index + 1}'s map has its own page's letters, and no other", sorted(listOf("Wolfgang Tifflinger", "gnome")[index]), letters(fontsOf(doc).single()))
+            }
+            assertSamePage(source, part, 0, was = index)
+        }
+    }
+}

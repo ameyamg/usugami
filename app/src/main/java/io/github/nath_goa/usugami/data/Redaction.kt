@@ -25,6 +25,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.pdmodel.font.PDSimpleFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType3Font
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceGray
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -51,16 +52,24 @@ import java.text.Bidi
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.TreeSet
+import kotlin.math.IEEErem
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToLong
+import kotlin.math.sin
 
 /**
  * Redact PDF: true removal, not a black box on top.
  *
  * Each page with a box is drawn as a picture, the boxes are painted solid black into the picture,
  * and the page's content is replaced by that picture at the same size: the text, images and
- * drawings under the boxes are no longer in the file at all. Pages without boxes stay as they are.
- * Then whatever else could still hold the hidden content goes (see [removeLeaks]).
+ * drawings under the boxes are no longer in the file at all. Pages without boxes stay as they are,
+ * but for the fonts they share with those pages, which forget the letters only those pages showed
+ * (see FontCleanup). Then whatever else could still hold the hidden content goes (see [removeLeaks]).
  *
  * Android's renderer leaves annotations out, so Usugami draws and searches a copy of the PDF in
  * which each visible annotation (comments, stamps, filled-in form fields) is part of its page
@@ -82,6 +91,12 @@ internal object Redactor {
 
     /** A glyph whose line rises or falls more than this for each point it runs (about 10 degrees) isn't level (see [GlyphBox.level]). */
     private const val LEVEL_SLOPE = 0.18f
+
+    /** A line within this of level, or of a quarter turn from it, is read as text extraction reads it (see Finder.levelled): a quarter of a degree, in radians. */
+    private const val LEVEL_TOLERANCE = PI / 720
+
+    /** A glyph turned up to this from the one before it on its line (20 degrees, in radians) carries on that line, as round a seal (see Finder.levelled). */
+    private const val CURVE_STEP = PI / 9
 
     /** Annotation flags (/F): hidden, and not shown on the screen (though perhaps printed). */
     private const val HIDDEN = 1 shl 1
@@ -400,7 +415,8 @@ internal object Redactor {
      * Text extraction takes each letter of a line of vertical writing (a font written down the page)
      * for a line of its own: a letter that carries on such a line follows the one before it with no
      * break between them (see [carriesOn]), so a word down a column is one word, and each glyph of
-     * it has its own cell (see [glyphBox]).
+     * it has its own cell (see [glyphBox]). A line that is neither level nor a quarter turn from it,
+     * as a watermark written across the page, is read turned level (see [levelled]).
      */
     private class Finder(private val query: String, private val check: () -> Unit) : PDFTextStripper() {
         val matches = ArrayList<List<RedactBox>>()
@@ -422,6 +438,25 @@ internal object Redactor {
         /** Whether a break between lines comes before the next glyph (see [space]). */
         private var pendingBreak = false
 
+        /** The glyph each levelled copy text extraction was given stands for (see [levelled]). */
+        private val drawn = IdentityHashMap<TextPosition, TextPosition>()
+
+        /** The glyph [levelled] turned last, while the next may carry on its line. */
+        private var turned: Turn? = null
+
+        /** How far below the page the lowest copy [levelled] made lies, as the copies read (see [Turn.line]). */
+        private var floor = 0f
+
+        /**
+         * A glyph [levelled] turned: where it ends on the page and its baseline's direction there,
+         * its size, the turn and move that made its copy, and how far below the page's middle the
+         * copy's line lies.
+         */
+        private class Turn(
+            val endX: Float, val endY: Float, val angle: Double, val size: Float,
+            val cosine: Float, val sine: Float, val moveX: Float, val moveY: Float, val line: Float,
+        )
+
         /** A page PDFBox can't read (a font on it naming an encoding it doesn't have, damaged content) is counted as not read, and the next is read. */
         override fun processPage(page: PDPage) {
             // Outside the try: what it throws to stop the search is no unreadable page.
@@ -441,6 +476,9 @@ internal object Redactor {
             text = PageText.Builder()
             glyphs.clear()
             line.clear()
+            drawn.clear()
+            turned = null
+            floor = 0f
             pendingBreak = false
             frame = page.shownFrame()
         }
@@ -467,7 +505,82 @@ internal object Redactor {
         override fun processTextPosition(text: TextPosition) {
             val unicode = text.unicode ?: ""
             read = readable(unicode) && !(unicode.length == 1 && Character.isISOControl(unicode[0]) && unnamed(text))
-            super.processTextPosition(text)
+            super.processTextPosition(levelled(text))
+        }
+
+        /**
+         * [glyph], or, on a line that is neither level nor a quarter turn from level as the page is
+         * shown (to a quarter of a degree; a watermark written across the page, the text layer of a
+         * scan lying askew), a copy of it, turned to run level and moved well off the page, which
+         * text extraction is given in its place. Text extraction takes a line to run level or a
+         * quarter turn round: along a line written at 45 degrees each glyph is a little higher than
+         * the one before, and was taken for a line of its own, as on a long line a few degrees off,
+         * after a few words, in the middle of a word. [drawn] leads back to the glyph, for where it
+         * is drawn. Vertical writing stays as it is.
+         *
+         * A glyph that starts on the line of the glyph turned before it (within half its size of that
+         * one's baseline) and is turned no more than [CURVE_STEP] from it carries on that line: its
+         * copy goes where the turn of the glyph before puts its start, turned by its own angle, so
+         * that the words of a seal, each letter turned its own way, or of a text layer whose words lie
+         * at angles a little apart, stay one line, with the room between them as it is; also a glyph
+         * near level there. Any other line starts below those turned before it on the page, so that
+         * the copies of two lines never fall on one another, where text extraction would take one
+         * for a copy of the other and leave it out.
+         */
+        private fun levelled(glyph: TextPosition): TextPosition {
+            val last = turned
+            turned = null
+            if (glyph.font?.isVertical == true) return glyph
+            val m = glyph.textMatrix
+            // The baseline's direction on the page, and as the page is shown, turned by /Rotate.
+            val angle = atan2(m.shearY.toDouble(), m.scaleX.toDouble())
+            val rotation = Math.toRadians(glyph.rotation.toDouble())
+            val off = angle - rotation
+            // The text's size: its "up", one unit of text space.
+            val size = hypot(m.shearX, m.scaleY)
+            if (!off.isFinite() || !size.isFinite() || size <= 0f) return glyph
+            val x = m.translateX
+            val y = m.translateY
+            val cosine = cos(-off).toFloat()
+            val sine = sin(-off).toFloat()
+            // Up for the copies, which all run level as the page is shown, and how far below the
+            // page's middle a point lies along it.
+            val upX = -sin(rotation).toFloat()
+            val upY = cos(rotation).toFloat()
+            fun below(px: Float, py: Float) = -((px - glyph.pageWidth / 2) * upX + (py - glyph.pageHeight / 2) * upY)
+            var to: Pair<Float, Float>? = null
+            if (last != null) {
+                val across = (y - last.endY) * cos(last.angle).toFloat() - (x - last.endX) * sin(last.angle).toFloat()
+                if (abs(across) <= 0.5f * max(size, last.size) && abs((angle - last.angle).IEEErem(2 * PI)) <= CURVE_STEP) {
+                    val toX = x * last.cosine - y * last.sine + last.moveX
+                    val toY = x * last.sine + y * last.cosine + last.moveY
+                    // Unless it would stray from that line's place below the page.
+                    if (abs(below(toX, toY) - last.line) <= max(size, last.size)) to = toX to toY
+                }
+            }
+            val line: Float
+            if (to == null) {
+                val quarter = PI / 2
+                if (abs(off - (off / quarter).roundToLong() * quarter) <= LEVEL_TOLERANCE) return glyph
+                val height = glyph.height.takeIf { it.isFinite() } ?: 0f
+                line = max(3f * (glyph.pageWidth + glyph.pageHeight), floor + 4f * max(size, abs(height)))
+                to = glyph.pageWidth / 2 - upX * line to glyph.pageHeight / 2 - upY * line
+            } else {
+                line = last!!.line
+            }
+            val moveX = to.first - (x * cosine - y * sine)
+            val moveY = to.second - (x * sine + y * cosine)
+            val matrix = m.multiply(Matrix(cosine, sine, -sine, cosine, moveX, moveY))
+            val endX = glyph.endX * cosine - glyph.endY * sine + moveX
+            val endY = glyph.endX * sine + glyph.endY * cosine + moveY
+            val copy = TextPosition(
+                glyph.rotation, glyph.pageWidth, glyph.pageHeight, matrix, endX, endY, glyph.height, endX - matrix.translateX,
+                glyph.widthOfSpace, glyph.unicode, glyph.characterCodes, glyph.font, glyph.fontSize, glyph.fontSizeInPt.toInt(),
+            )
+            drawn[copy] = glyph
+            floor = max(floor, max(below(to.first, to.second), below(endX, endY)))
+            turned = Turn(glyph.endX, glyph.endY, angle, size, cosine, sine, moveX, moveY, line)
+            return copy
         }
 
         /** Whether [glyph] is a simple font's glyph with no ToUnicode entry and no Adobe glyph name. */
@@ -511,20 +624,22 @@ internal object Redactor {
         }
 
         private fun endLine() {
-            for ((glyph, mirrored) in readingOrder(line)) {
+            for ((glyph, mirrored) in readingOrder(withoutUnseenSpaces(line))) {
                 // Text extraction found a gap there, with no space in the text: between two words,
                 // or between two letters of letter-spaced text. Right after a break it is that break.
                 if (glyph == null) {
                     if (!pendingBreak) text.gap()
                     continue
                 }
+                // Where it is drawn: a levelled copy's glyph.
+                val shape = drawn[glyph] ?: glyph
                 if (pendingBreak) {
                     pendingBreak = false
-                    if (!carriesOn(glyphs.lastOrNull(), glyph)) text.lineBreak()
+                    if (!carriesOn(glyphs.lastOrNull(), shape)) text.lineBreak()
                 }
                 val unicode = glyph.unicode ?: ""
                 text.glyph(glyphs.size, if (mirrored) mirror(unicode) else unicode)
-                glyphs += glyph
+                glyphs += shape
             }
             line.clear()
         }
@@ -559,6 +674,23 @@ internal object Redactor {
                 if (shapes.isNotEmpty()) this.matches += Redaction.boxesFor(index, shapes, frame.shownWidth, frame.shownHeight)
             }
         }
+    }
+
+    /**
+     * [line] (null between two words) without the spaces that take no room: a space whose place the
+     * next glyph starts at. Chromium writes a character that shows nothing (a soft hyphen inside a
+     * word, a zero-width space or joiner) as its font's space, with the character in an /ActualText
+     * span text extraction doesn't read, and moves back over it: read as a space, it split the word,
+     * which was then not found. A space the next glyph merely comes before or after, as where a line
+     * is drawn from right to left, stays.
+     */
+    internal fun withoutUnseenSpaces(line: List<TextPosition?>): List<TextPosition?> = line.filterIndexed { i, glyph ->
+        val next = line.getOrNull(i + 1)
+        val unicode = glyph?.unicode
+        if (glyph == null || next == null || unicode.isNullOrEmpty() || !unicode.all(Char::isWhitespace) || glyph.widthDirAdj <= 0f || next.dir != glyph.dir) {
+            return@filterIndexed true
+        }
+        abs(next.xDirAdj - glyph.xDirAdj) > 0.1f * glyph.widthDirAdj || abs(next.yDirAdj - glyph.yDirAdj) > 0.1f * glyph.widthDirAdj
     }
 
     /**
@@ -701,14 +833,24 @@ internal object Redactor {
      * How far the glyph's font reaches above and below the baseline, in text space (ems): the higher
      * of its ascent and its bounding box's top, so accents on capitals are covered, and the lower of
      * its descent and its bounding box's bottom. Values out of reason give way to typical ones.
+     *
+     * The font descriptor's measures and box are in thousandths of an em whatever the font
+     * program's own matrix says: LibreOffice embeds an OpenType font as Type 1 with a matrix of
+     * 1/2048, and scaled by that, the box of a match ended below the tops of its capitals. A box
+     * PDFBox takes from the program itself is in the program's units, and a Type 3 font's are all in
+     * its own glyph space: those go by the font's matrix.
      */
     private fun fontExtent(glyph: TextPosition): Pair<Float, Float> {
         val font = glyph.font ?: return 1f to -0.3f
-        val scale = try { font.fontMatrix.scaleY } catch (_: Exception) { 0.001f }
+        val own = try { font.fontMatrix.scaleY } catch (_: Exception) { 0.001f }
+        val described = if (font is PDType3Font) own else 0.001f
         val descriptor = font.fontDescriptor
-        val box = try { font.boundingBox } catch (_: Exception) { null }
-        val ascent = listOfNotNull(descriptor?.ascent, box?.upperRightY).map { it * scale }.filter { it in 0.5f..1.3f }.maxOrNull() ?: 1f
-        val descent = listOfNotNull(descriptor?.descent, box?.lowerLeftY).map { it * scale }.filter { it in -0.5f..-0.05f }.minOrNull() ?: -0.3f
+        // As PDFBox takes it: the descriptor's box, unless it is all zeros.
+        val box = descriptor?.fontBoundingBox?.takeIf { it.lowerLeftX != 0f || it.lowerLeftY != 0f || it.upperRightX != 0f || it.upperRightY != 0f }
+            ?.let { it.lowerLeftY * described to it.upperRightY * described }
+            ?: try { font.boundingBox?.let { it.lowerLeftY * own to it.upperRightY * own } } catch (_: Exception) { null }
+        val ascent = listOfNotNull(descriptor?.ascent?.times(described), box?.second).filter { it in 0.5f..1.3f }.maxOrNull() ?: 1f
+        val descent = listOfNotNull(descriptor?.descent?.times(described), box?.first).filter { it in -0.5f..-0.05f }.minOrNull() ?: -0.3f
         return ascent to descent
     }
 
@@ -722,14 +864,26 @@ internal object Redactor {
 
     /**
      * Replaces each page with [boxes] by a picture of it, drawn from [view] (the copy the preview
-     * showed), with the boxes black, then removes what could leak the hidden content. Pages that
-     * would keep some of it out of sight become pictures too (see [keepingHidden]). [searched] is
-     * what Find text looked for: the form fields that hold it go too, once no page that stays shows
-     * them (see [dropFieldsHolding]).
+     * showed), with the boxes black, then removes what could leak the hidden content, the letters
+     * only those pages showed in the fonts they share with pages that stay too (see FontCleanup).
+     * Pages that would keep some of it out of sight become pictures too (see [keepingHidden]).
+     * [searched] is what Find text looked for: the form fields that hold it go too, once no page
+     * that stays shows them (see [dropFieldsHolding]).
+     *
+     * A page tree may list one page object twice: two pages on the screen, one in the file, which
+     * becomes one picture. Its boxes are those drawn on it wherever it is listed; otherwise the
+     * picture made last would replace the other, and with it the other's boxes.
      */
     fun redact(doc: PDDocument, view: File, boxes: List<RedactBox>, searched: List<String>, check: () -> Unit) {
-        val byPage = boxes.groupBy { it.page }
+        val byPage = HashMap(boxes.groupBy { it.page })
         require(byPage.isNotEmpty() && byPage.keys.all { it in 0 until doc.numberOfPages })
+        val listed = IdentityHashMap<COSDictionary, MutableList<Int>>()
+        doc.pages.forEachIndexed { index, page -> listed.getOrPut(page.cosObject) { ArrayList() } += index }
+        for (indices in listed.values) {
+            val all = indices.flatMap { byPage[it].orEmpty() }
+            if (indices.size < 2 || all.isEmpty()) continue
+            for (index in indices) byPage[index] = all.map { it.copy(page = index) }
+        }
         // Pages that would keep out of sight what the boxes hide become pictures too, without boxes.
         val pictured = (byPage.keys + keepingHidden(doc, byPage, check)).toSortedSet()
         val redactedPages = identitySet<COSBase>()
@@ -743,12 +897,23 @@ internal object Redactor {
             XObjectCleanup.drawnBy(page, drawnThere)
         }
 
+        // Fonts the pages that become pictures share with pages that stay forget the letters only
+        // they showed, while those pages still have their text (the pictures come from [view]). A
+        // page listed twice becomes a picture wherever it is listed.
+        val going = identitySet<COSBase>().apply { pictured.forEach { add(doc.getPage(it).cosObject) } }
+        val pages = doc.pages.toList()
+        FontCleanup.forget(doc, pages.filter { it.cosObject !in going }, pages.filter { it.cosObject in going }, check = check)
+
         ParcelFileDescriptor.open(view, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
             PdfRenderer(descriptor).use { renderer ->
                 if (renderer.pageCount != doc.numberOfPages) throw IOException("The copy has ${renderer.pageCount} pages, not ${doc.numberOfPages}")
+                val replaced = identitySet<COSBase>()
                 for (index in pictured) {
                     check()
-                    replaceWithPicture(doc, doc.getPage(index), renderer, index, byPage[index].orEmpty(), check)
+                    val page = doc.getPage(index)
+                    // Listed twice, and a picture already.
+                    if (!replaced.add(page.cosObject)) continue
+                    replaceWithPicture(doc, page, renderer, index, byPage[index].orEmpty(), check)
                 }
             }
         }
@@ -945,14 +1110,17 @@ internal object Redactor {
      * - the document's information (title, author, …) and XMP metadata, which often repeat its text;
      * - bookmarks, whose titles can name what was hidden, and the tags (structure tree) for screen
      *   readers, which keep copies of the text, alternate text and ActualText;
-     * - form fields whose only places were on redacted pages, with their values, and XFA form data;
-     *   and those that hold what was [searched] for and that no page that stays shows;
+     * - form fields whose only places were on redacted pages, with their values, also where the
+     *   form's own list doesn't lead to them (see [withBareFields]), and XFA form data; and those
+     *   that hold what was [searched] for and that no page that stays shows;
      * - what digital signatures, which no longer match, say of their signers;
      * - named destinations that lead to redacted pages, whose names can repeat their headings;
      * - attached files, JavaScript, applications' private data (PieceInfo, where some apps keep a
      *   whole editable copy), article threads, XMP metadata of pages, and page actions;
      * - the pop-ups of annotations that were removed, and what else on other pages points at them.
-     * The pages without boxes otherwise stay as they were, links and form fields included.
+     * The annotations and fields that go are emptied where they are, so that nothing that still
+     * refers to one keeps what it held. The pages without boxes otherwise stay as they were, links
+     * and form fields included.
      */
     private fun removeLeaks(doc: PDDocument, redactedPages: Set<COSBase>, removedAnnotations: Set<COSBase>, searched: List<String>) {
         doc.document.trailer.removeItem(COSName.INFO)
@@ -986,12 +1154,27 @@ internal object Redactor {
             for (key in old.keySet().toList()) if (leadsToRedactedPage(old.getItem(key))) old.removeItem(key)
         }
 
+        // What goes: the annotations of the pages now pictures (but one a page that stays lists too),
+        // and the fields left with no place on a page. A field that a widget of a page that stays
+        // belongs to (/Parent) has one, also where the field doesn't list that widget among its kids.
+        val placed = identitySet<COSBase>()
+        for (page in doc.pages) page.cosObject.getCOSArray(COSName.ANNOTS)?.forEach { (it.resolve() as? COSDictionary)?.let(placed::add) }
+        val owners = identitySet<COSBase>()
+        for (annotation in placed) {
+            if (annotation is COSDictionary && annotation.getCOSName(COSName.SUBTYPE) == COSName.WIDGET) fieldOf(annotation).drop(1).forEach(owners::add)
+        }
+        // The page tree, which a broken widget may name as its field (/Parent): none of it is one.
+        val tree = identitySet<COSBase>()
+        catalog.getDictionaryObject(COSName.PAGES)?.let(tree::add)
+        for (page in doc.pages) generateSequence(page.cosObject) { it.getDictionaryObject(COSName.PARENT) as? COSDictionary }.take(64).forEach(tree::add)
+        val gone = withBareFields(removedAnnotations.filterIsInstance<COSDictionary>().filter { it !in placed && it !in owners }, placed, owners, tree)
+
         catalog.getCOSDictionary(COSName.ACRO_FORM)?.let { form ->
             form.removeItem(COSName.XFA)
             val fields = form.getCOSArray(COSName.FIELDS)
             if (fields != null) {
-                pruneFields(fields, removedAnnotations, identitySet())
-                dropFieldsHolding(doc, fields, searched)
+                pruneFields(fields, gone, identitySet())
+                dropFieldsHolding(doc, fields, searched).filterTo(gone) { it !in placed && it !in owners }
             }
             if (fields == null || fields.size() == 0) {
                 catalog.removeItem(COSName.ACRO_FORM)
@@ -1015,7 +1198,6 @@ internal object Redactor {
         // annotation that went: a pop-up, the window of one, goes with it, and a reply or a field
         // forgets it. Otherwise the annotation, and an attached file with it, would stay in the file.
         val kept = doc.pages.filter { it.cosObject !in redactedPages }
-        val gone = identitySet<COSBase>().apply { addAll(removedAnnotations) }
         for (page in kept) {
             val cos = page.cosObject
             for (key in REMOVED_PAGE_KEYS) cos.removeItem(key)
@@ -1028,12 +1210,14 @@ internal object Redactor {
                 }
             }
         }
+        val popups = ArrayList<COSDictionary>()
         for (page in kept) {
             val annotations = page.cosObject.getCOSArray(COSName.ANNOTS) ?: continue
             for (i in annotations.size() - 1 downTo 0) {
                 val annotation = annotations.getObject(i) as? COSDictionary ?: continue
                 if (annotation.getCOSName(COSName.SUBTYPE) == COSName.getPDFName("Popup") && annotation.getDictionaryObject(COSName.PARENT) in gone) {
                     annotations.remove(i)
+                    popups += annotation
                     continue
                 }
                 annotation.removeItem(COSName.getPDFName("AF"))
@@ -1042,6 +1226,71 @@ internal object Redactor {
                 }
             }
         }
+
+        // What went is emptied where it is, so that it holds nothing whatever else still leads to it:
+        // a button on a page that stays that resets, sends or hides the fields it lists (/Fields, /T)
+        // kept a field with its value and its look in the file, as did anything else that names one.
+        // Such a list keeps its entry, now an empty dictionary: taken out, "reset these" could become
+        // "reset all". What a page that stays still shows or has as a field, the page tree, and what
+        // is no annotation or field however it is listed (see [annotationOrField]) are left as they are.
+        val shown = identitySet<COSBase>().apply {
+            addAll(owners)
+            addAll(tree)
+        }
+        for (page in doc.pages) page.cosObject.getCOSArray(COSName.ANNOTS)?.forEach { it.resolve()?.let(shown::add) }
+        for (item in gone.toList() + popups) {
+            if (item is COSDictionary && item !in shown && annotationOrField(item)) item.clear()
+        }
+    }
+
+    /**
+     * Whether [item], which a redacted page lists among its annotations or a field above one of them
+     * leads to, is an annotation (a /Subtype the PDF standard names) or a form field (no /Subtype,
+     * a name, type, value or parent, and no /S, which an action or a tag has). A broken PDF may list
+     * there what is none, such as a font, a layer or the form itself, which pages that stay use.
+     */
+    private fun annotationOrField(item: COSDictionary): Boolean {
+        if (item is COSStream) return false
+        val type = item.getCOSName(COSName.TYPE)
+        if (type != null && type != COSName.ANNOT) return false
+        val subtype = item.getCOSName(COSName.SUBTYPE)
+        if (subtype != null) return subtype.name in ANNOTATION_SUBTYPES
+        return item.getItem(COSName.SUBTYPE) == null && !item.containsKey(COSName.S) && FIELD_KEYS.any(item::containsKey)
+    }
+
+    /**
+     * The annotations in [removed] (those of the pages now pictures) and the form fields that go
+     * with them: each field above a removed widget that is left with no place on a page. The form's
+     * own list (/AcroForm /Fields) needn't lead to such a field: a PDF whose pages were copied from
+     * another often has no list at all, and the field is then reached through a widget of a page
+     * that stays (/Parent, then /Kids). So the fields are walked up from the widgets, and each loses
+     * the kids that went and those that lead nowhere. A field left with nothing, or with only
+     * widgets that are on no page (their page was deleted before, and they show nothing), goes too,
+     * with those widgets: its value was shown on the redacted pages only. [placed] are the
+     * annotations of the pages that stay, and [owners] the fields their widgets belong to. The walk
+     * stops at the page [tree], which a broken widget may name as its parent.
+     */
+    private fun withBareFields(removed: List<COSDictionary>, placed: Set<COSBase>, owners: Set<COSBase>, tree: Set<COSBase>): MutableSet<COSBase> {
+        val gone = identitySet<COSBase>().apply { addAll(removed) }
+        for (widget in removed) {
+            if (widget.getCOSName(COSName.SUBTYPE) != COSName.WIDGET) continue
+            var field = widget.getDictionaryObject(COSName.PARENT) as? COSDictionary
+            var depth = 0
+            while (field != null && field !in gone && field !in placed && field !in tree && depth++ < 32) {
+                val kids = field.getCOSArray(COSName.KIDS) ?: break
+                for (i in kids.size() - 1 downTo 0) {
+                    val kid = kids.getObject(i) as? COSDictionary
+                    if (kid == null || kid in gone) kids.remove(i)
+                }
+                val left = (0 until kids.size()).mapNotNull { kids.getObject(it) as? COSDictionary }
+                // A kid with a name or kids of its own is a field, which may have a place elsewhere.
+                if (field in owners || left.any { it in placed || it.containsKey(COSName.T) || it.containsKey(COSName.KIDS) }) break
+                gone += field
+                gone += left
+                field = field.getDictionaryObject(COSName.PARENT) as? COSDictionary
+            }
+        }
+        return gone
     }
 
     /** A form field's type (/FT), which it may inherit from the fields above it. */
@@ -1101,17 +1350,23 @@ internal object Redactor {
      * [searched], and that no page that stays has a widget of: those whose widgets were all on pages
      * now pictures, and those with widgets on no page at all, which [pruneFields] leaves, as nothing
      * removed them. Their values go with them. Fields left with none under them go too. Those a
-     * page that stays shows, the user left there.
+     * page that stays shows, the user left there. Returns the fields taken out, and all under them.
      */
-    private fun dropFieldsHolding(doc: PDDocument, kids: COSArray, searched: List<String>) {
+    private fun dropFieldsHolding(doc: PDDocument, kids: COSArray, searched: List<String>): Set<COSBase> {
+        val dropped = identitySet<COSBase>()
         val wanted = searched.map(PageText::normalize).filter { it.isNotEmpty() }
-        if (wanted.isEmpty()) return
+        if (wanted.isEmpty()) return dropped
         fun has(text: String) = PageText.normalize(text).let { t -> wanted.any { t.contains(it, ignoreCase = true) } }
         val onPages = identitySet<COSDictionary>()
         for (page in doc.pages) page.cosObject.getCOSArray(COSName.ANNOTS)?.forEach { (it.resolve() as? COSDictionary)?.let(onPages::add) }
         val doomed = identitySet<COSBase>()
         walkFields(kids, onPages) { field, _ -> if (fieldTexts(field).any(::has)) doomed += field }
         if (doomed.isNotEmpty()) pruneFields(kids, doomed, identitySet())
+        for (field in doomed) {
+            dropped += field
+            (field as? COSDictionary)?.getCOSArray(COSName.KIDS)?.let { collectFields(it, dropped, identitySet<COSBase>().apply { add(field) }) }
+        }
+        return dropped
     }
 
     /** Removes widgets in [removed] from the form's field tree, and fields left with none. */
@@ -1158,6 +1413,16 @@ internal object Redactor {
 
     /** A signature field's signature and what it locks. */
     private val SIGNATURE_KEYS = listOf(COSName.V, COSName.getPDFName("Lock"), COSName.SV)
+
+    /** The kinds of annotation (/Subtype) the PDF standard names. */
+    private val ANNOTATION_SUBTYPES = setOf(
+        "Text", "Link", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Highlight", "Underline", "Squiggly",
+        "StrikeOut", "Caret", "Stamp", "Ink", "Popup", "FileAttachment", "Sound", "Movie", "Screen", "Widget", "PrinterMark",
+        "TrapNet", "Watermark", "3D", "Redact", "Projection", "RichMedia",
+    )
+
+    /** A form field has at least one of these: its name, type, value, or the field it belongs to. */
+    private val FIELD_KEYS = listOf(COSName.T, COSName.FT, COSName.V, COSName.PARENT)
 
     private val REMOVED_PAGE_KEYS = listOf(
         COSName.METADATA, COSName.PIECE_INFO, COSName.AA, COSName.STRUCT_PARENTS, COSName.getPDFName("B"),

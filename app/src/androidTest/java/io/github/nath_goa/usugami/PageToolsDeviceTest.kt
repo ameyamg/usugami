@@ -14,7 +14,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSFloat
+import com.tom_roush.pdfbox.cos.COSInteger
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNull
 import com.tom_roush.pdfbox.cos.COSObject
 import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.cos.COSString
@@ -35,6 +38,7 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDoc
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDAcroForm
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDComboBox
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDXFAResource
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import io.github.nath_goa.usugami.data.Flattening
 import io.github.nath_goa.usugami.data.NothingToFlatten
@@ -48,6 +52,7 @@ import io.github.nath_goa.usugami.ui.SplitMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -366,6 +371,60 @@ class PageToolsDeviceTest {
             assertImages(parts[1].file, listOf(1, 2), "Split's second part")
             assertDrawn(parts[1].file, 2)
         }
+    }
+
+    /** Page [index] of [result] (of [source], at [was]) looks pixel for pixel and copies out as before. */
+    private fun assertSamePage(source: File, was: Int, result: File, index: Int) {
+        fun pixels(bitmap: Bitmap) = IntArray(bitmap.width * bitmap.height).also { bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height) }
+        val before = pixels(render(source, was))
+        assertTrue("Page ${was + 1} shows something to begin with", before.any { it != Color.WHITE })
+        assertTrue("Page ${index + 1} of ${result.name} looks as before", before.contentEquals(pixels(render(result, index))))
+        assertEquals("Page ${index + 1} of ${result.name} copies out as before", pageTexts(source)[was], pageTexts(result)[index])
+    }
+
+    /** Which of LibreOffice's letter's letters [file]'s font maps hold, as UTF-16 in hex, in every stream decoded. */
+    private fun lettersIn(file: File): List<String> = everythingIn(file).let { all -> LETTER_CODES.filter { all.contains(it, ignoreCase = true) } }
+
+    /**
+     * LibreOffice's letter: page 1 says 山田太郎 様, page 2 太郎, in one font whose /ToUnicode map
+     * lists each letter once. With page 1 left out of Reorganize (in place, and laid out again) and
+     * of Merge, the font no longer spells 山, 田 or 様 anywhere in the file; page 2 looks and copies
+     * out as before.
+     */
+    @Test fun fontsForgetTheLettersOnlyPagesLeftOutShowed() {
+        val file = asset("libreoffice-letter.pdf")
+        assertEquals("The map spells the name to begin with", LETTER_CODES, lettersIn(file))
+        val letter = import(file)
+        val alpha = import(asset("alpha.pdf"))
+        // Page 2 is at [index] of [result], which the next tool run deletes.
+        fun assertForgotten(result: File, index: Int) {
+            val kept = save(result, result.name)
+            assertEquals("${kept.name}'s font maps 太 and 郎 only", LETTER_CODES.filter { it in TARO }, lettersIn(kept))
+            assertSamePage(file, 1, kept, index)
+        }
+        assertForgotten(engine.reorganize(letter, emptyList(), pagesOf(letter, 1), "letter_removed").file, 0)
+        assertForgotten(engine.reorganize(letter, emptyList(), listOf(PdfPageRef.blank(0, 595f, 842f), PdfPageRef(letter.id, 1)), "letter_laid_out").file, 1)
+        assertForgotten(engine.merge(listOf(letter, alpha), listOf(PdfPageRef(letter.id, 1), PdfPageRef(alpha.id, 0)), "letter_merged").file, 0)
+    }
+
+    /**
+     * Each part of a split of LibreOffice's letter (see above) keeps in its font only the letters its
+     * own pages show. The parts made after the first, of page 1 and of both pages, keep every letter:
+     * that is what shows the first part's cut left the source's fonts as they were (the input file,
+     * which Split never writes, is checked as well).
+     */
+    @Test fun eachPartOfASplitSpellsOnlyItsOwnPages() {
+        val file = asset("libreoffice-letter.pdf")
+        val source = import(file)
+        val bytes = source.file.readBytes()
+        val parts = engine.split(source, listOf(listOf(1), listOf(0), listOf(0, 1)), "letter").map { save(it.file, "split_${it.file.name}") }
+        assertEquals("Page 2's part maps 太 and 郎 only", LETTER_CODES.filter { it in TARO }, lettersIn(parts[0]))
+        assertSamePage(file, 1, parts[0], 0)
+        assertEquals("Page 1's part, made after it, keeps every letter", LETTER_CODES, lettersIn(parts[1]))
+        assertSamePage(file, 0, parts[1], 0)
+        assertEquals("So does the part of both pages", LETTER_CODES, lettersIn(parts[2]))
+        for (index in 0..1) assertSamePage(file, index, parts[2], index)
+        assertArrayEquals("The input file is as it was", bytes, source.file.readBytes())
     }
 
     /**
@@ -846,6 +905,12 @@ class PageToolsDeviceTest {
     private companion object {
         /** A PDF long enough that its pages as objects would crowd the saved state. */
         const val LONG_PAGES = 5000
+
+        /** The letters of libreoffice-letter.pdf's font map, as UTF-16 in hex: 山, 田, 太, 郎 and 様. */
+        val LETTER_CODES = listOf("<5C71>", "<7530>", "<592A>", "<90CE>", "<69D8>")
+
+        /** 太 and 郎, which page 2 shows. */
+        val TARO = setOf("<592A>", "<90CE>")
     }
 
     private fun red(pixel: Int) = Color.red(pixel) > 200 && Color.green(pixel) < 80 && Color.blue(pixel) < 80
@@ -1038,5 +1103,654 @@ class PageToolsDeviceTest {
         } catch (_: Stop) {
         }
         assertTrue(File(app.cacheDir, "output/tools").listFiles().isNullOrEmpty())
+    }
+
+    // Made-up PDFs written object by object, for what the page tools must leave out or keep.
+
+    private fun name(text: String): COSName = COSName.getPDFName(text)
+
+    private fun dict(vararg entries: Pair<String, COSBase>) = COSDictionary().apply { for ((key, value) in entries) setItem(name(key), value) }
+
+    private fun array(vararg items: COSBase) = COSArray().apply { items.forEach(::add) }
+
+    private fun numbers(vararg values: Number) = COSArray().apply { values.forEach { add(if (it is Int) COSInteger.get(it.toLong()) else COSFloat(it.toFloat())) } }
+
+    /** A stream of [doc] holding [content], compressed, so its words are found only once it is read. */
+    private fun stream(doc: PDDocument, content: String, vararg entries: Pair<String, COSBase>): COSStream =
+        doc.document.createCOSStream().apply {
+            createOutputStream(COSName.FLATE_DECODE).use { it.write(content.toByteArray(Charsets.ISO_8859_1)) }
+            for ((key, value) in entries) setItem(name(key), value)
+        }
+
+    /** A 16 by 2 gray picture whose bytes are [marker]. */
+    private fun picture(doc: PDDocument, marker: String): COSStream = stream(
+        doc, marker.padEnd(32, '.'),
+        "Type" to COSName.XOBJECT, "Subtype" to COSName.IMAGE, "Width" to COSInteger.get(16), "Height" to COSInteger.get(2),
+        "BitsPerComponent" to COSInteger.get(8), "ColorSpace" to COSName.DEVICEGRAY,
+    )
+
+    /** A form of [doc] drawing [content] in [box]. */
+    private fun form(doc: PDDocument, content: String, box: COSArray, vararg entries: Pair<String, COSBase>): COSStream =
+        stream(doc, content, "Type" to COSName.XOBJECT, "Subtype" to COSName.FORM, "BBox" to box, *entries)
+
+    /** An A4 page of [doc] saying [words] and drawing [content] with [resources] (which name Helvetica /F1), or with those it inherits. */
+    private fun page(doc: PDDocument, words: String, content: String = "", resources: COSBase? = dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject))): PDPage =
+        PDPage(PDRectangle.A4).also { page ->
+            doc.addPage(page)
+            page.cosObject.setItem(COSName.CONTENTS, stream(doc, "BT /F1 14 Tf 72 760 Td ($words) Tj ET $content"))
+            resources?.let { page.cosObject.setItem(COSName.RESOURCES, it) }
+        }
+
+    /** A widget on [page] at height [y], with [entries]. */
+    private fun widget(page: PDPage, y: Int, vararg entries: Pair<String, COSBase>) = dict(
+        "Type" to COSName.ANNOT, "Subtype" to COSName.WIDGET, "Rect" to numbers(72, y, 300, y + 20), "P" to page.cosObject, "F" to COSInteger.get(4), *entries,
+    )
+
+    /**
+     * A static XFA form (ordinary fields, and the XFA part holding every value again) goes when
+     * pages are removed, also when every field went with them: a cover sheet kept, the filled pages
+     * left out. Static XFA stayed then, values and all.
+     */
+    @Test fun aStaticXfaFormGoesWithItsLastField() {
+        val file = made("xfa_cover.pdf")
+        PDDocument().use { doc ->
+            val pages = listOf("COVER SHEET", "FORM ONE", "FORM TWO").map { page(doc, it) }
+            val form = PDAcroForm(doc).also { doc.documentCatalog.acroForm = it }
+            for ((index, value) in listOf("SECRET SURNAME", "SECRET PASSPORT").withIndex()) {
+                val field = widget(pages[index + 1], 400, "FT" to COSName.TX, "T" to COSString("field$index"), "V" to COSString(value))
+                pages[index + 1].cosObject.setItem(COSName.ANNOTS, array(field))
+                form.cosObject.getCOSArray(COSName.FIELDS).add(field)
+            }
+            form.xfa = PDXFAResource(stream(doc, "<xdp:xdp><surname>XFA SURNAME</surname><passport>XFA PASSPORT</passport></xdp:xdp>"))
+            doc.save(file)
+        }
+        val source = import(file)
+        assertTrue("The fixture holds the words checked below", everythingIn(source.file).contains("XFA SURNAME"))
+        fun assertGone(result: File, what: String) {
+            val everything = everythingIn(result)
+            for (gone in listOf("XFA SURNAME", "XFA PASSPORT", "SECRET SURNAME", "SECRET PASSPORT")) assertFalse("$what: \"$gone\" is still in the file", everything.contains(gone))
+            PDDocument.load(result).use { doc -> assertFalse("$what: an XFA form is left", doc.documentCatalog.acroForm?.hasXFA() == true) }
+        }
+        assertGone(engine.reorganize(source, emptyList(), pagesOf(source, 0), "xfa_cover").file, "The form's pages removed")
+        val alpha = import(asset("alpha.pdf"))
+        assertGone(engine.merge(listOf(source, alpha), listOf(PdfPageRef(source.id, 0), PdfPageRef(alpha.id, 0)), "xfa_merged").file, "Merged without them")
+    }
+
+    /**
+     * A field shown in two places went from the form with its page, but stayed in the file, value
+     * and all, through a button on a kept page that lists the fields it clears; a part of a split
+     * took it along too. Nothing more is cut: a part with both pages keeps it, and the button its list.
+     */
+    @Test fun fieldsThatWentAreNotKeptByAButton() {
+        val file = made("button.pdf")
+        PDDocument().use { doc ->
+            val pages = listOf("PAGE ONE", "PAGE TWO").map { page(doc, it) }
+            val account = dict("FT" to COSName.TX, "T" to COSString("account"), "V" to COSString("SECRET ACCOUNT"))
+            val places = listOf(300, 260).map { widget(pages[1], it, "Parent" to account) }
+            account.setItem(COSName.KIDS, array(*places.toTypedArray()))
+            pages[1].cosObject.setItem(COSName.ANNOTS, array(*places.toTypedArray()))
+            val button = widget(pages[0], 200, "FT" to COSName.BTN, "Ff" to COSInteger.get(65536), "T" to COSString("button"), "A" to dict("S" to name("ResetForm"), "Fields" to array(account)))
+            pages[0].cosObject.setItem(COSName.ANNOTS, array(button))
+            PDAcroForm(doc).also { doc.documentCatalog.acroForm = it }.cosObject.setItem(COSName.FIELDS, array(account, button))
+            doc.save(file)
+        }
+        val source = import(file)
+        /** The names of the fields the button on page 1 of [result] clears: null for one cut from it. */
+        fun listed(result: File) = PDDocument.load(result).use { doc ->
+            val fields = (doc.getPage(0).cosObject.getCOSArray(COSName.ANNOTS).getObject(0) as COSDictionary).getCOSDictionary(COSName.A).getCOSArray(COSName.FIELDS)
+            (0 until fields.size()).map { (fields.getObject(it) as? COSDictionary)?.getString(COSName.T) }
+        }
+        val removed = engine.reorganize(source, emptyList(), pagesOf(source, 0), "button_removed").file
+        assertFalse("Page 2 removed: its field's value is still in the file", everythingIn(removed).contains("SECRET ACCOUNT"))
+        assertEquals("The button no longer leads to the field that went", listOf<String?>(null), listed(removed))
+        val parts = engine.split(source, listOf(listOf(0), listOf(0, 1)), "button")
+        assertFalse("The part of page 1 has page 2's field", everythingIn(parts[0].file).contains("SECRET ACCOUNT"))
+        assertEquals("A part of both pages keeps the field, and the button its list", listOf<String?>("account"), listed(parts[1].file))
+    }
+
+    /**
+     * Merge, page mode: a PDF none of whose pages is in the list isn't joined. Removing its pages
+     * from the list leaves it among the PDFs to merge, and its title and script came along with no
+     * page of it.
+     */
+    @Test fun mergeLeavesOutAPdfWithNoPageInTheList() {
+        val file = made("second.pdf")
+        PDDocument().use { doc ->
+            page(doc, "SECOND ONE")
+            doc.documentInformation.title = "SECOND TITLE"
+            val script = dict("S" to COSName.JAVA_SCRIPT, "JS" to COSString("app.alert('SECOND SCRIPT');"))
+            doc.documentCatalog.cosObject.setItem(COSName.NAMES, dict("JavaScript" to dict("Names" to array(COSString("init"), script))))
+            doc.save(file)
+        }
+        val second = import(file)
+        val alpha = import(asset("alpha.pdf"))
+        val merged = engine.merge(listOf(second, alpha), listOf(PdfPageRef(alpha.id, 2), PdfPageRef(alpha.id, 0)), "without_second").file
+        assertEquals(2, pageTexts(merged).size)
+        val everything = everythingIn(merged)
+        for (gone in listOf("SECOND ONE", "SECOND TITLE", "SECOND SCRIPT")) assertFalse("\"$gone\" is in the result", everything.contains(gone))
+    }
+
+    /**
+     * /P and /Parent lead up to a page from an annotation or a field. As the name of a picture in a
+     * list of resources, or of a check box's state, they are names like any other: a kept page lost
+     * a picture it draws under such a name when a removed page drew it too.
+     */
+    @Test fun aPictureNamedPIsStillDrawn() {
+        for (named in listOf("P", "Parent")) {
+            val file = made("named_$named.pdf")
+            PDDocument().use { doc ->
+                val logo = picture(doc, "LOGO OF BOTH")
+                val tick = picture(doc, "TICK OF BOTH")
+                val font = dict("F1" to PDType1Font.HELVETICA.cosObject)
+                val first = page(doc, "PAGE ONE", "q 100 0 0 20 100 300 cm /$named Do Q", dict("Font" to font, "XObject" to dict(named to logo)))
+                // A check box whose "on" look is the state named the same, drawing the other picture.
+                val on = form(doc, "q 10 0 0 10 0 0 cm /T Do Q", numbers(0, 0, 10, 10), "Resources" to dict("XObject" to dict("T" to tick)))
+                val box = widget(first, 400, "FT" to COSName.BTN, "T" to COSString("box"), "V" to name(named), "AS" to name(named), "AP" to dict("N" to dict(named to on)))
+                first.cosObject.setItem(COSName.ANNOTS, array(box))
+                page(doc, "PAGE TWO", "q 100 0 0 20 100 300 cm /Logo Do Q q 10 0 0 10 100 400 cm /Tick Do Q", dict("Font" to font, "XObject" to dict("Logo" to logo, "Tick" to tick)))
+                doc.save(file)
+            }
+            val source = import(file)
+            val everything = everythingIn(engine.reorganize(source, emptyList(), pagesOf(source, 0), "named_$named").file)
+            assertTrue("A picture page 1 draws as /$named stays when page 2, which drew it too, goes", everything.contains("LOGO OF BOTH"))
+            assertTrue("and so does the picture of its check box's state /$named", everything.contains("TICK OF BOTH"))
+        }
+    }
+
+    /**
+     * Four pages drawn with one list of resources (with [inherited], from the page tree), as
+     * LibreOffice writes every PDF:
+     * 1. draws a form (a logo) whose own resources are that same list, and which draws a picture from it;
+     * 2. draws a photo, paints with a tiling pattern and sets a soft mask, each with text and a picture of its own;
+     * 3. draws through content without resources of its own, which takes the page's: a form (a
+     *    picture, a pattern, a soft mask), a glyph of a Type 3 font, the look of a stamp;
+     * 4. has an inline image without its end: what it draws can't be told.
+     */
+    private fun sharedLists(file: File, inherited: Boolean): File = file.also {
+        PDDocument().use { doc ->
+            val font = dict("F1" to PDType1Font.HELVETICA.cosObject)
+            fun says(text: String) = "BT /F1 8 Tf 2 2 Td ($text) Tj ET"
+            val whole = numbers(0, 0, 600, 850)
+            fun cell(text: String, resources: COSDictionary = dict("Font" to font)) = stream(
+                doc, "${says(text)} 0 0 6 6 re f",
+                "Type" to COSName.PATTERN, "PatternType" to COSInteger.ONE, "PaintType" to COSInteger.ONE, "TilingType" to COSInteger.ONE,
+                "BBox" to numbers(0, 0, 12, 12), "XStep" to COSInteger.get(12), "YStep" to COSInteger.get(12), "Resources" to resources,
+            )
+            fun mask(text: String, resources: COSDictionary = dict("Font" to font)) = dict(
+                "Type" to COSName.EXT_G_STATE,
+                "SMask" to dict(
+                    "Type" to COSName.MASK, "S" to COSName.LUMINOSITY,
+                    "G" to form(doc, "1 g 0 0 600 850 re f 0 g ${says(text)}", whole, "Group" to dict("S" to COSName.TRANSPARENCY, "CS" to COSName.DEVICEGRAY), "Resources" to resources),
+                ),
+            )
+            val shared = COSDictionary()
+            // Referred to, not written again inside each form that names it.
+            val list = COSObject(shared)
+            val glyph = stream(doc, "100 0 d0 q 100 0 0 100 0 0 cm /GlyphImg Do Q")
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 100, 100), "FontMatrix" to numbers(0.01f, 0, 0, 0.01f, 0, 0),
+                "CharProcs" to dict("a" to glyph), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(97), name("a"))),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(97), "Widths" to numbers(100),
+            )
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3))
+            shared.setItem(COSName.XOBJECT, dict(
+                "Logo" to form(doc, "q 100 0 0 50 400 700 cm /LogoImg Do Q", whole, "Resources" to list),
+                "LogoImg" to picture(doc, "PAGE1 LOGO IMAGE"),
+                "Photo" to picture(doc, "PAGE2 PHOTO"),
+                "Bare" to form(doc, "q 100 0 0 50 300 600 cm /DeepImg Do Q /Pattern cs /P3 scn 300 500 100 50 re f q /GS3 gs 0 g 450 500 50 50 re f Q", whole),
+                "DeepImg" to picture(doc, "PAGE3 DEEP IMAGE"),
+                "GlyphImg" to picture(doc, "PAGE3 GLYPH IMAGE"),
+                "NoteImg" to picture(doc, "PAGE3 NOTE IMAGE"),
+            ))
+            shared.setItem(COSName.PATTERN, dict(
+                "P2" to cell("PAGE2 PATTERN TEXT", dict("Font" to font, "XObject" to dict("In" to picture(doc, "PAGE2 PATTERN IMAGE")))),
+                "P3" to cell("PAGE3 PATTERN TEXT"),
+            ))
+            shared.setItem(COSName.EXT_G_STATE, dict(
+                "GS2" to mask("PAGE2 MASK TEXT", dict("Font" to font, "XObject" to dict("In" to picture(doc, "PAGE2 MASK IMAGE")))),
+                "GS3" to mask("PAGE3 MASK TEXT"),
+            ))
+            val resources = if (inherited) null else list
+            page(doc, "PAGE ONE", "/Logo Do", resources)
+            page(doc, "PAGE TWO", "q 200 0 0 100 100 300 cm /Photo Do Q /Pattern cs /P2 scn 100 450 200 100 re f q /GS2 gs 0 g 350 300 100 100 re f Q", resources)
+            val third = page(doc, "PAGE THREE", "/Bare Do BT /T3 40 Tf 100 300 Td (a) Tj ET", resources)
+            val look = form(doc, "q 50 0 0 50 0 0 cm /NoteImg Do Q", numbers(0, 0, 50, 50))
+            third.cosObject.setItem(COSName.ANNOTS, array(dict("Type" to COSName.ANNOT, "Subtype" to name("Stamp"), "Rect" to numbers(100, 100, 150, 150), "F" to COSInteger.get(4), "P" to third.cosObject, "AP" to dict("N" to look))))
+            page(doc, "PAGE FOUR", "BT /F1 14 Tf 72 600 Td (BEFORE THE IMAGE) Tj ET BI /W 1 /H 1 /BPC 8 /CS /G ID x", resources)
+            if (inherited) doc.pages.cosObject.setItem(COSName.RESOURCES, list)
+            doc.save(file)
+        }
+    }
+
+    /**
+     * Split: a part took, with the list of resources its pages share with the others, every page's
+     * patterns and soft masks (only the pictures and forms were sorted out), and the whole list
+     * again through a form that names it as its own. And nothing a page draws may go missing for
+     * that: what it draws through content without resources of its own (which went missing), and
+     * all of the list when its content can't be read to the end.
+     */
+    @Test fun splitPartsKeepOnlyWhatTheirPagesName() {
+        val of = listOf(
+            listOf("PAGE1 LOGO IMAGE"),
+            listOf("PAGE2 PHOTO", "PAGE2 PATTERN TEXT", "PAGE2 PATTERN IMAGE", "PAGE2 MASK TEXT", "PAGE2 MASK IMAGE"),
+            listOf("PAGE3 DEEP IMAGE", "PAGE3 PATTERN TEXT", "PAGE3 MASK TEXT", "PAGE3 GLYPH IMAGE", "PAGE3 NOTE IMAGE"),
+        )
+        for (inherited in listOf(false, true)) {
+            val how = if (inherited) "inherited" else "shared"
+            val source = import(sharedLists(made("lists_$how.pdf"), inherited))
+            val all = everythingIn(source.file)
+            assertTrue("$how: the fixture holds what is looked for below", of.flatten().all { all.contains(it) })
+            val originals = (0..2).map { render(source.file, it) }
+            val parts = engine.split(source, listOf(listOf(0), listOf(1), listOf(2), listOf(3), listOf(1, 2), listOf(0, 3)), "lists_$how")
+            val everything = parts.map { everythingIn(it.file) }
+            // Each part of one page holds what its page draws, and nothing another page draws, and looks as it did.
+            for (index in 0..2) {
+                for ((owner, texts) in of.withIndex()) {
+                    for (text in texts) assertEquals("$how: the part of page ${index + 1} has \"$text\"", index == owner, everything[index].contains(text))
+                }
+                assertTrue("$how: page ${index + 1} looks in its part as it did", render(parts[index].file, 0).sameAs(originals[index]))
+            }
+            // A page that can't be read to its end may draw anything: its part keeps the whole list.
+            assertTrue("$how: the part of a page that can't be read keeps everything it lists", of.flatten().all { everything[3].contains(it) })
+            // Two pages in a part: what either draws, and not what page 1 does.
+            assertTrue("$how: a part of pages 2 and 3 has what both draw", (of[1] + of[2]).all { everything[4].contains(it) } && !everything[4].contains(of[0][0]))
+            for (index in 0..1) assertTrue("$how: page ${index + 2} looks in that part as it did", render(parts[4].file, index).sameAs(originals[index + 1]))
+            // A page that can be read with one that can't: what page 1 names doesn't narrow the list page 4 keeps whole.
+            assertTrue("$how: a part of pages 1 and 4 keeps everything page 4 lists", of.flatten().all { everything[5].contains(it) })
+            assertTrue("$how: page 1 looks in that part as it did", render(parts[5].file, 0).sameAs(originals[0]))
+        }
+    }
+
+    /**
+     * Split: a link whose action also gives a structure destination (/SD, PDF 2.0) leads into the
+     * tags, and brought the whole tree into the part, with the alternate text of every page.
+     */
+    @Test fun aPartHasNothingOfTheTags() {
+        val file = made("tagged_link.pdf")
+        PDDocument().use { doc ->
+            val pages = listOf("PAGE ONE", "PAGE TWO").map { page(doc, it) }
+            val root = dict("Type" to name("StructTreeRoot"))
+            val document = dict("Type" to COSName.STRUCT_ELEM, "S" to name("Document"), "P" to root)
+            val figures = pages.mapIndexed { index, page ->
+                page.cosObject.setInt(COSName.STRUCT_PARENTS, index)
+                dict("Type" to COSName.STRUCT_ELEM, "S" to name("Figure"), "P" to document, "Pg" to page.cosObject, "Alt" to COSString("ALT OF PAGE ${index + 1}"), "K" to COSInteger.ZERO)
+            }
+            document.setItem(COSName.K, array(*figures.toTypedArray()))
+            root.setItem(COSName.K, document)
+            root.setItem(COSName.PARENT_TREE, dict("Nums" to array(COSInteger.ZERO, array(figures[0]), COSInteger.ONE, array(figures[1]))))
+            doc.documentCatalog.cosObject.setItem(COSName.STRUCT_TREE_ROOT, root)
+            // A link to page 2, and to its figure.
+            val action = dict("S" to name("GoTo"), "D" to array(pages[1].cosObject, name("Fit")), "SD" to array(figures[1], name("Fit")))
+            pages[0].cosObject.setItem(COSName.ANNOTS, array(dict("Type" to COSName.ANNOT, "Subtype" to name("Link"), "Rect" to numbers(72, 600, 272, 620), "A" to action)))
+            doc.save(file)
+        }
+        val part = engine.split(import(file), listOf(listOf(0)), "tagged_link").single().file
+        val everything = everythingIn(part)
+        for (gone in listOf("ALT OF PAGE 2", "ALT OF PAGE 1", "StructElem")) assertFalse("The part of page 1 has no tags: \"$gone\" is in it", everything.contains(gone))
+    }
+
+    /** An article thread whose beads were all on removed pages stayed, with the article's title and author. */
+    @Test fun anArticleGoesWithItsLastBead() {
+        val file = made("articles.pdf")
+        PDDocument().use { doc ->
+            val pages = listOf("PAGE ONE", "PAGE TWO", "PAGE THREE").map { page(doc, it) }
+            // An article over the pages [on]: its beads in a ring, each on its page.
+            fun article(title: String, vararg on: Int): COSDictionary {
+                val thread = dict("Type" to name("Thread"), "I" to dict("Title" to COSString(title), "Author" to COSString("$title AUTHOR")))
+                val beads = on.map { dict("Type" to name("Bead"), "T" to thread, "P" to pages[it].cosObject, "R" to numbers(72, 600, 300, 700)) }
+                for ((i, bead) in beads.withIndex()) {
+                    bead.setItem(COSName.N, beads[(i + 1) % beads.size])
+                    bead.setItem(COSName.V, beads[(i + beads.size - 1) % beads.size])
+                    val page = pages[on[i]].cosObject
+                    page.setItem(COSName.B, (page.getCOSArray(COSName.B) ?: COSArray()).apply { add(bead) })
+                }
+                thread.setItem(COSName.F, beads[0])
+                return thread
+            }
+            val gone = article("ARTICLE ON TWO AND THREE", 1, 2)
+            doc.documentCatalog.cosObject.setItem(COSName.THREADS, array(gone, article("ARTICLE ON ONE AND TWO", 0, 1)))
+            // A link on page 1 that opens the article that goes.
+            pages[0].cosObject.setItem(COSName.ANNOTS, array(dict("Type" to COSName.ANNOT, "Subtype" to name("Link"), "Rect" to numbers(72, 500, 272, 520), "A" to dict("S" to name("Thread"), "D" to gone))))
+            doc.save(file)
+        }
+        val source = import(file)
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "articles").file
+        val everything = everythingIn(result)
+        assertFalse("The article that was all on pages 2 and 3 is still in the file", everything.contains("ARTICLE ON TWO AND THREE"))
+        assertTrue("The article with a bead on page 1 stays", everything.contains("ARTICLE ON ONE AND TWO AUTHOR"))
+        PDDocument.load(result).use { doc -> assertEquals(1, doc.documentCatalog.cosObject.getCOSArray(COSName.THREADS).size()) }
+    }
+
+    /**
+     * A bookmark that leads nowhere itself and only holds others (a heading) stayed, with its title,
+     * when every bookmark under it went with a removed page. One that does something itself stays.
+     */
+    @Test fun aHeadingLeftWithoutBookmarksGoes() {
+        val file = made("headings.pdf")
+        PDDocument().use { doc ->
+            val pages = listOf("PAGE ONE", "PAGE TWO").map { page(doc, it) }
+            fun to(page: PDPage) = array(page.cosObject, name("Fit"))
+            val root = dict("Type" to name("Outlines"))
+            val intro = dict("Title" to COSString("Introduction"), "Parent" to root, "Dest" to to(pages[0]))
+            // A heading over a heading over a bookmark to page 2: both headings are left with nothing.
+            val heading = dict("Title" to COSString("SALARIES"), "Parent" to root, "Prev" to intro, "Count" to COSInteger.get(2))
+            val inner = dict("Title" to COSString("BOARD"), "Parent" to heading, "Count" to COSInteger.ONE)
+            val chair = dict("Title" to COSString("CHAIR"), "Parent" to inner, "Dest" to to(pages[1]))
+            // A heading that does something itself stays, though what it held went.
+            val links = dict("Title" to COSString("Links"), "Parent" to root, "Prev" to heading, "Count" to COSInteger.ONE, "A" to dict("S" to COSName.URI, "URI" to COSString("https://example.org/")))
+            val web = dict("Title" to COSString("TO PAGE TWO"), "Parent" to links, "Dest" to to(pages[1]))
+            intro.setItem(COSName.NEXT, heading)
+            heading.setItem(COSName.NEXT, links)
+            for ((parent, kid) in listOf(heading to inner, inner to chair, links to web)) {
+                parent.setItem(COSName.FIRST, kid)
+                parent.setItem(COSName.LAST, kid)
+            }
+            root.setItem(COSName.FIRST, intro)
+            root.setItem(COSName.LAST, links)
+            root.setInt(COSName.COUNT, 6)
+            doc.documentCatalog.cosObject.setItem(COSName.OUTLINES, root)
+            doc.save(file)
+        }
+        val source = import(file)
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "headings").file
+        PDDocument.load(result).use { doc ->
+            val outline = doc.documentCatalog.documentOutline
+            val items = outline.children().toList()
+            assertEquals("The headings that held only page 2's bookmarks go", listOf("Introduction", "Links"), items.map { it.title })
+            assertTrue(items[1].children().none())
+            assertEquals(2, outline.cosObject.getInt(COSName.COUNT))
+        }
+        val everything = everythingIn(result)
+        for (gone in listOf("SALARIES", "BOARD", "CHAIR", "TO PAGE TWO")) assertFalse("\"$gone\" is still in the file", everything.contains(gone))
+    }
+
+    /**
+     * How a merged PDF opens is its first PDF's to say: a PDF that opens at its own first page
+     * (LibreOffice writes that into every PDF), merged after one that says nothing, made the whole
+     * open there, in the middle; so did a PDF whose page was added in Reorganize.
+     */
+    @Test fun aMergedPdfOpensAsItsFirstPdfSays() {
+        fun pdf(words: String, opens: Boolean) = import(made("${words.lowercase()}.pdf").also { file ->
+            PDDocument().use { doc ->
+                val first = page(doc, "$words ONE")
+                page(doc, "$words TWO")
+                if (opens) doc.documentCatalog.cosObject.setItem(COSName.OPEN_ACTION, array(first.cosObject, name("XYZ"), COSNull.NULL, COSNull.NULL, COSInteger.ZERO))
+                doc.save(file)
+            }
+        })
+        val opens = pdf("OPENS", opens = true)
+        val plain = pdf("PLAIN", opens = false)
+        fun openAction(file: File) = PDDocument.load(file).use { doc -> doc.documentCatalog.cosObject.getDictionaryObject(COSName.OPEN_ACTION) }
+        assertNull("Merged after a PDF that says nothing", openAction(engine.merge(listOf(plain, opens), null, "plain_first").file))
+        assertNull("Added in Reorganize", openAction(engine.reorganize(plain, listOf(opens), listOf(PdfPageRef(plain.id, 0), PdfPageRef(opens.id, 0)), "added").file))
+        val first = engine.merge(listOf(opens, plain), null, "opens_first").file
+        PDDocument.load(first).use { doc ->
+            assertSame("The first PDF says how the whole opens", doc.getPage(0).cosObject, (doc.documentCatalog.cosObject.getDictionaryObject(COSName.OPEN_ACTION) as COSArray).getObject(0))
+        }
+    }
+
+    /**
+     * One PDF's layers are all on but those it lists as off, another's all off but those it lists
+     * as on (/BaseState /OFF). Merged entry by entry, one rule hid the other PDF's layers.
+     */
+    @Test fun layersShowAsTheyDidOnceMerged() {
+        /** One page whose square is in a layer; with [startsOff], every layer is off but those listed on, and a second layer is left off. */
+        fun layered(title: String, startsOff: Boolean) = import(made("$title.pdf").also { file ->
+            PDDocument().use { doc ->
+                val shown = dict("Type" to COSName.OCG, "Name" to COSString(title))
+                val hidden = dict("Type" to COSName.OCG, "Name" to COSString("$title drafts"))
+                page(doc, title, "/OC /L BDC 0 g 100 300 200 200 re f EMC /OC /H BDC 0 g 100 600 200 100 re f EMC", dict("Properties" to dict("L" to shown, "H" to hidden)))
+                val config = if (startsOff) dict("BaseState" to COSName.OFF, "ON" to array(shown)) else dict("OFF" to array(hidden))
+                config.setItem(name("Order"), array(shown, hidden))
+                doc.documentCatalog.cosObject.setItem(COSName.OCPROPERTIES, dict("OCGs" to array(shown, hidden), "D" to config))
+                doc.save(file)
+            }
+        })
+        /** Which layers of [file] show when it opens, by name. */
+        fun shown(file: File) = PDDocument.load(file).use { doc ->
+            val layers = doc.documentCatalog.cosObject.getCOSDictionary(COSName.OCPROPERTIES)
+            val config = layers.getCOSDictionary(COSName.D)
+            fun listed(key: COSName) = config.getCOSArray(key)?.let { list -> (0 until list.size()).map { list.getObject(it) } }.orEmpty()
+            val off = config.getCOSName(COSName.BASE_STATE) == COSName.OFF
+            val groups = layers.getCOSArray(COSName.OCGS)
+            (0 until groups.size()).associate { index ->
+                val group = groups.getObject(index) as COSDictionary
+                group.getString(COSName.NAME) to if (off) group in listed(COSName.ON) else group !in listed(COSName.OFF)
+            }
+        }
+        val usual = layered("Drawing", startsOff = false)
+        val other = layered("Notes", startsOff = true)
+        val each = mapOf("Drawing" to true, "Drawing drafts" to false, "Notes" to true, "Notes drafts" to false)
+        assertEquals("The usual way first", each, shown(engine.merge(listOf(usual, other), null, "usual_first").file))
+        assertEquals("The usual way second", each, shown(engine.merge(listOf(other, usual), null, "usual_second").file))
+    }
+
+    /**
+     * Content without resources of its own takes the page's: the glyph of a Type 3 font, the look
+     * of an annotation, and (for some viewers) a form that asks for a name its own list lacks. A
+     * picture a kept page shows only that way was emptied when a removed page drew it too.
+     */
+    @Test fun whatAGlyphOrALookTakesFromThePagesListStays() {
+        val file = made("glyph.pdf")
+        val pictures = listOf("GLYPH IMAGE OF BOTH", "NOTE IMAGE OF BOTH", "FORM IMAGE OF BOTH")
+        PDDocument().use { doc ->
+            val glyph = stream(doc, "100 0 d0 q 100 0 0 100 0 0 cm /GlyphImg Do Q")
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 100, 100), "FontMatrix" to numbers(0.01f, 0, 0, 0.01f, 0, 0),
+                "CharProcs" to dict("a" to glyph), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(97), name("a"))),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(97), "Widths" to numbers(100),
+            )
+            val font = dict("F1" to PDType1Font.HELVETICA.cosObject)
+            val lenient = form(doc, "q 100 0 0 50 300 600 cm /FormImg Do Q", numbers(0, 0, 600, 850), "Resources" to dict("Font" to font))
+            val (glyphImage, noteImage, formImage) = pictures.map { picture(doc, it) }
+            val shared = COSObject(dict(
+                "Font" to dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3),
+                "XObject" to dict("GlyphImg" to glyphImage, "NoteImg" to noteImage, "FormImg" to formImage, "Lenient" to lenient),
+            ))
+            val first = page(doc, "PAGE ONE", "BT /T3 40 Tf 100 300 Td (a) Tj ET /Lenient Do", shared)
+            val look = form(doc, "q 50 0 0 50 0 0 cm /NoteImg Do Q", numbers(0, 0, 50, 50))
+            first.cosObject.setItem(COSName.ANNOTS, array(dict("Type" to COSName.ANNOT, "Subtype" to name("Stamp"), "Rect" to numbers(100, 100, 150, 150), "F" to COSInteger.get(4), "P" to first.cosObject, "AP" to dict("N" to look))))
+            page(doc, "PAGE TWO", "q 100 0 0 20 100 300 cm /GlyphImg Do Q q 100 0 0 20 100 400 cm /NoteImg Do Q q 100 0 0 20 100 500 cm /FormImg Do Q", shared)
+            doc.save(file)
+        }
+        val source = import(file)
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "glyph").file
+        val everything = everythingIn(result)
+        for (kept in pictures) assertTrue("Page 2 removed: \"$kept\", which page 1 still shows, is in the file", everything.contains(kept))
+        assertTrue("Page 1 looks as it did", render(result, 0).sameAs(render(source.file, 0)))
+    }
+
+    /**
+     * A pattern, a soft mask, a Type 3 font and a comment's look whose resources are the list the
+     * pages share (as LibreOffice writes them) made a kept page that uses them count every picture
+     * of that list as its own: a removed page's photo stayed in the file.
+     */
+    @Test fun aRemovedPagesPhotoGoesThoughWhatAKeptPageUsesNamesTheSharedList() {
+        val file = made("named_list.pdf")
+        PDDocument().use { doc ->
+            val shared = COSDictionary()
+            // Referred to, not written again inside each that names it.
+            val list = COSObject(shared)
+            val whole = numbers(0, 0, 600, 850)
+            val cell = stream(
+                doc, "q 12 0 0 12 0 0 cm /Kept Do Q",
+                "Type" to COSName.PATTERN, "PatternType" to COSInteger.ONE, "PaintType" to COSInteger.ONE, "TilingType" to COSInteger.ONE,
+                "BBox" to numbers(0, 0, 12, 12), "XStep" to COSInteger.get(12), "YStep" to COSInteger.get(12), "Resources" to list,
+            )
+            val mask = dict(
+                "Type" to COSName.EXT_G_STATE,
+                "SMask" to dict(
+                    "Type" to COSName.MASK, "S" to COSName.LUMINOSITY,
+                    "G" to form(doc, "1 g 0 0 600 850 re f q 200 0 0 100 350 300 cm /Kept Do Q", whole, "Group" to dict("S" to COSName.TRANSPARENCY, "CS" to COSName.DEVICEGRAY), "Resources" to list),
+                ),
+            )
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 100, 100), "FontMatrix" to numbers(0.01f, 0, 0, 0.01f, 0, 0),
+                "CharProcs" to dict("a" to stream(doc, "100 0 d0 q 100 0 0 100 0 0 cm /Kept Do Q")), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(97), name("a"))),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(97), "Widths" to numbers(100), "Resources" to list,
+            )
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3))
+            shared.setItem(COSName.XOBJECT, dict("Kept" to picture(doc, "KEPT IMAGE"), "Gone" to picture(doc, "GONE PHOTO")))
+            shared.setItem(COSName.PATTERN, dict("P1" to cell))
+            shared.setItem(COSName.EXT_G_STATE, dict("GS1" to mask))
+            val first = page(doc, "PAGE ONE", "/Pattern cs /P1 scn 100 450 200 100 re f q /GS1 gs 0 g 350 300 100 100 re f Q BT /T3 40 Tf 100 200 Td (a) Tj ET", list)
+            val look = form(doc, "q 50 0 0 50 0 0 cm /Kept Do Q", numbers(0, 0, 50, 50), "Resources" to list)
+            first.cosObject.setItem(COSName.ANNOTS, array(dict("Type" to COSName.ANNOT, "Subtype" to name("Stamp"), "Rect" to numbers(100, 100, 150, 150), "F" to COSInteger.get(4), "P" to first.cosObject, "AP" to dict("N" to look))))
+            page(doc, "PAGE TWO", "q 200 0 0 100 100 300 cm /Gone Do Q", list)
+            doc.save(file)
+        }
+        val source = import(file)
+        assertTrue("The fixture holds the photo", everythingIn(source.file).contains("GONE PHOTO"))
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "named_list").file
+        val everything = everythingIn(result)
+        assertFalse("Page 2 removed: its photo is still in the file", everything.contains("GONE PHOTO"))
+        assertTrue("The picture page 1 paints with stays", everything.contains("KEPT IMAGE"))
+        assertTrue("Page 1 looks as it did", render(result, 0).sameAs(render(source.file, 0)))
+    }
+
+    /** A picture written into the content itself (an inline image), ended by an EI that no Q follows. */
+    private val inlineImage = "BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"
+
+    /**
+     * PDFBox ends an inline image only at an EI that Q, EMC or S follows, and took what a page
+     * draws after any other for the image's data, up to the next one; other viewers draw it. A part
+     * of a split lost the graphics state and the pattern the page sets there, and Reorganize emptied
+     * the picture that pattern draws when a removed page drew it too.
+     */
+    @Test fun whatAPageDrawsAfterAnInlineImageStays() {
+        val file = made("inline_image.pdf")
+        PDDocument().use { doc ->
+            val shared = picture(doc, "SHARED PICTURE")
+            val cell = stream(
+                doc, "q 12 0 0 12 0 0 cm /Shared Do Q",
+                "Type" to COSName.PATTERN, "PatternType" to COSInteger.ONE, "PaintType" to COSInteger.ONE, "TilingType" to COSInteger.ONE,
+                "BBox" to numbers(0, 0, 12, 12), "XStep" to COSInteger.get(12), "YStep" to COSInteger.get(12), "Resources" to dict("XObject" to dict("Shared" to shared)),
+            )
+            val list = COSObject(dict(
+                "Font" to dict("F1" to PDType1Font.HELVETICA.cosObject),
+                "ExtGState" to dict("GS1" to dict("Type" to COSName.EXT_G_STATE, "ca" to COSFloat(0.25f))),
+                "Pattern" to dict("P1" to cell),
+                "XObject" to dict("Shared" to shared),
+            ))
+            page(doc, "PAGE ONE", "$inlineImage\n/GS1 gs 1 0 0 rg 100 300 200 200 re f /Pattern cs /P1 scn 100 550 200 100 re f\n$inlineImage", list)
+            page(doc, "PAGE TWO", "q 100 0 0 20 100 300 cm /Shared Do Q", list)
+            doc.save(file)
+        }
+        val source = import(file)
+        val original = render(source.file, 0)
+        val part = engine.split(source, listOf(listOf(0), listOf(1)), "inline_image").first().file
+        assertTrue("Page 1 looks in its part as it did", render(part, 0).sameAs(original))
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "inline_image").file
+        assertTrue("Page 2 removed: the picture page 1's pattern draws is in the file", everythingIn(result).contains("SHARED PICTURE"))
+        assertTrue("Page 1 looks as it did", render(result, 0).sameAs(original))
+    }
+
+    /**
+     * A photo a removed page draws after an inline image whose EI no Q follows (see
+     * [whatAPageDrawsAfterAnInlineImageStays]), on the page itself or inside a form, stayed in the
+     * file: PDFBox never saw it drawn.
+     */
+    @Test fun aRemovedPagesPhotoDrawnAfterAnInlineImageGoes() {
+        val file = made("inline_photo.pdf")
+        PDDocument().use { doc ->
+            val shared = COSDictionary()
+            val list = COSObject(shared)
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject))
+            shared.setItem(COSName.XOBJECT, dict(
+                "Photo2" to picture(doc, "PAGE2 PHOTO"),
+                "Photo3" to picture(doc, "PAGE3 PHOTO"),
+                "Wrap" to form(doc, "$inlineImage\nq 200 0 0 100 0 0 cm /Photo3 Do Q\n$inlineImage", numbers(0, 0, 600, 850), "Resources" to list),
+            ))
+            page(doc, "PAGE ONE", "", list)
+            page(doc, "PAGE TWO", "$inlineImage\nq 200 0 0 100 100 300 cm /Photo2 Do Q\n$inlineImage", list)
+            page(doc, "PAGE THREE", "q 1 0 0 1 100 300 cm /Wrap Do Q", list)
+            doc.save(file)
+        }
+        val source = import(file)
+        val everything = everythingIn(engine.reorganize(source, emptyList(), pagesOf(source, 0), "inline_photo").file)
+        for (gone in listOf("PAGE2 PHOTO", "PAGE3 PHOTO")) assertFalse("Pages 2 and 3 removed: \"$gone\" is still in the file", everything.contains(gone))
+    }
+
+    /**
+     * A structure tree that lists a link itself among its tags, rather than through an object
+     * reference, made Split cut the link from its own page in the part, as it cuts the tags.
+     */
+    @Test fun aLinkListedAmongTheTagsStaysOnItsPage() {
+        val file = made("tagged_annotation.pdf")
+        PDDocument().use { doc ->
+            val first = page(doc, "PAGE ONE")
+            page(doc, "PAGE TWO")
+            val link = dict("Type" to COSName.ANNOT, "Subtype" to name("Link"), "Rect" to numbers(72, 600, 272, 620), "A" to dict("S" to COSName.URI, "URI" to COSString("https://example.org/")))
+            first.cosObject.setItem(COSName.ANNOTS, array(link))
+            val root = dict("Type" to name("StructTreeRoot"))
+            root.setItem(COSName.K, dict("Type" to COSName.STRUCT_ELEM, "S" to name("Link"), "P" to root, "Pg" to first.cosObject, "K" to array(link)))
+            doc.documentCatalog.cosObject.setItem(COSName.STRUCT_TREE_ROOT, root)
+            doc.save(file)
+        }
+        val part = engine.split(import(file), listOf(listOf(0)), "tagged_annotation").single().file
+        PDDocument.load(part).use { doc -> assertEquals("The link stays on page 1", 1, doc.getPage(0).annotations.size) }
+    }
+
+    /**
+     * Pages with lists of resources of their own that share one list of pictures, and a form whose
+     * own resources name that list of pictures: a part of a split took every page's pictures
+     * through the form.
+     */
+    @Test fun aPartTakesNoOtherPagesPictureThroughASharedListOfPictures() {
+        val file = made("shared_pictures.pdf")
+        PDDocument().use { doc ->
+            val pictures = COSDictionary()
+            // Referred to, not written again in each list that names it.
+            val list = COSObject(pictures)
+            pictures.setItem(name("Logo"), form(doc, "q 100 0 0 50 0 0 cm /LogoImg Do Q", numbers(0, 0, 100, 50), "Resources" to dict("XObject" to list)))
+            pictures.setItem(name("LogoImg"), picture(doc, "PAGE1 LOGO IMAGE"))
+            pictures.setItem(name("Photo"), picture(doc, "PAGE2 PHOTO"))
+            page(doc, "PAGE ONE", "q 1 0 0 1 100 600 cm /Logo Do Q", dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject), "XObject" to list))
+            page(doc, "PAGE TWO", "q 200 0 0 100 100 300 cm /Photo Do Q", dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject), "XObject" to list))
+            doc.save(file)
+        }
+        val source = import(file)
+        val parts = engine.split(source, listOf(listOf(0), listOf(1)), "shared_pictures")
+        val first = everythingIn(parts[0].file)
+        assertFalse("The part of page 1 has page 2's photo", first.contains("PAGE2 PHOTO"))
+        assertTrue("The part of page 1 has its logo", first.contains("PAGE1 LOGO IMAGE"))
+        assertTrue("Page 1 looks in its part as it did", render(parts[0].file, 0).sameAs(render(source.file, 0)))
+        assertTrue("The part of page 2 has its photo", everythingIn(parts[1].file).contains("PAGE2 PHOTO"))
+    }
+
+    /**
+     * Merge's page mode leaves out a PDF none of whose pages is in the list (see
+     * [mergeLeavesOutAPdfWithNoPageInTheList]); the note under the result still said the new PDF
+     * had no password when only that PDF had one.
+     */
+    @Test fun aPdfLeftOutOfAMergeSaysNothingOfItsPassword() {
+        val vm = onMain { PdfToolsViewModel(app, SavedStateHandle()) }.also { vm = it }
+        onMain { vm.reset() }
+        onMain { vm.addPdfs(listOf(picked(asset("alpha.pdf")), picked(asset("protected.pdf"))), replace = false) }
+        waitUntil("the password to be asked") { vm.locked.value.size == 1 && !vm.importing.value }
+        onMain { vm.unlock(vm.locked.value.single(), "test123") }
+        waitUntil("both PDFs to be added") { vm.inputs.value.size == 2 }
+        val locked = onMain { vm.inputs.value.single { it.password.isNotEmpty() } }
+        onMain { for (page in vm.pages.value.filter { it.inputId == locked.id }) vm.removePage(page) }
+        onMain { vm.runMerge(pageMode = true, fileName = "without_protected") }
+        waitUntil("the merge") { vm.result.value != null && !vm.processing.value }
+        assertFalse("Only the PDF left out had a password", onMain { vm.passwordRemoved.value })
+    }
+
+    /** PDFBox wouldn't join a page whose list of annotations holds a number, which viewers pass over: the merge failed. */
+    @Test fun aPageWhoseAnnotationsHoldANumberIsMerged() {
+        val file = made("odd_annotations.pdf")
+        PDDocument().use { doc ->
+            val first = page(doc, "ODD ONE")
+            val link = dict("Type" to COSName.ANNOT, "Subtype" to name("Link"), "Rect" to numbers(72, 600, 272, 620), "A" to dict("S" to COSName.URI, "URI" to COSString("https://example.org/")))
+            first.cosObject.setItem(COSName.ANNOTS, array(COSInteger.get(5), link))
+            doc.save(file)
+        }
+        val odd = import(file)
+        val alpha = import(asset("alpha.pdf"))
+        PDDocument.load(engine.merge(listOf(alpha, odd), null, "odd_annotations").file).use { doc ->
+            assertEquals(4, doc.numberOfPages)
+            assertEquals("The link stays", 1, doc.getPage(3).annotations.size)
+        }
     }
 }

@@ -6,6 +6,142 @@ All notable changes to Usugami are listed here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Redact PDF, Reorganize PDF, Merge PDF (pages) and Split PDF:** the fonts left in the file no
+  longer spell out what was removed. A page made a picture, or left out, shared its fonts with the
+  pages that stay, and those fonts stayed whole: their list of letters for copying text
+  (/ToUnicode), their widths and their glyphs, also for the letters only the removed page showed.
+  Many PDF makers number a font's letters in the order the text first uses them (LibreOffice,
+  ReportLab), so that list read like the removed text with its repeats left out, for anyone who
+  opened the file as text. Now each font forgets the letters only the removed pages showed (each
+  part of a split: every letter its own pages don't show): they leave its list and its widths (but
+  for a font without a space of its own, such as TeX's bitmap fonts, whose widths set how wide a
+  copied-out space is), and, in the TrueType fonts where a letter leads to its glyph beyond doubt
+  (as LibreOffice, ReportLab and most PDF libraries embed them) and in Type 3 fonts, their glyphs
+  are emptied; the space stays. A font only the removed pages showed text with is emptied. Every
+  page that stays looks and copies out exactly as before; a font that isn't fully understood is left
+  as it was, and so is every font when a page that stays can't be read with certainty. The fonts a
+  form lists for its fields, and those the look of a field or of a free-text comment is drawn with,
+  are kept whole (a viewer draws the field again with them as a value is typed in); so are a font's
+  widths where those left would all be one (a viewer would then draw a font that isn't embedded with
+  all letters as wide), and the names of a font's letters where without them PDFBox would take it
+  for another kind of font. A list of letters none of which would be left keeps one code of the
+  removed letters, giving no letter (a viewer takes an empty list for none, and finds the letters
+  another way). Split PDF takes longer for it: about a third longer for 300 pages split into single
+  pages, and up to ten times as long where a PDF embeds a large font whole (such as a Chinese font
+  of 20 MB), whose parts then keep only their own letters of it (156 KB a part instead of 11.7 MB).
+- **Redact PDF:**
+  - **Form fields and comments of a redacted page** leave nothing of themselves in the file. A
+    button on a page that stays that resets, sends or hides fields it lists, or a link that hides a
+    comment, kept the field or comment it named in the PDF, value and all, where anyone who opens
+    the file as text could read it. Now what goes is emptied where it is. Such a list keeps its
+    entry, now empty, so a button that resets some fields doesn't come to reset all of them. A
+    field of a redacted page that the form's own list doesn't lead to (as in a PDF whose pages were
+    copied from another) goes too, and a comment that a page that stays lists as well stays as it
+    was.
+  - **A page the PDF lists twice** (two pages on the screen, one page in the file) is blacked out
+    wherever boxes were drawn on either of the two. Only the boxes of the last one were painted, so
+    what was boxed on the other showed again, on both.
+- **Find text in Redact PDF and in the reader:**
+  - **The box of a match** covers the whole height of the letters in a font with a matrix of its
+    own, as LibreOffice embeds OpenType fonts such as Inter. The box was about half as tall as the
+    letters, so the tops of capitals and accents showed above the black. Text selected in the
+    reader is highlighted to the tops of its letters too.
+  - **A word with a soft hyphen or a zero-width space inside it** is found in a PDF printed from
+    Chrome, which writes such a character as a space that takes no room, with the next letter
+    starting where the space does. That space split the word, which was then not found. Text
+    selected in the reader no longer breaks such a word in two either.
+  - **Words on a line that is neither level nor upright**, such as a watermark written across the
+    page, are found, and Redact PDF blacks out all of such a match. Text extraction read such a
+    line a few letters at a time, each as a line of its own.
+  - **A match on a slanted line** is boxed a few letters at a time. One upright box over the whole
+    slant blacked out the page's other text all round it.
+- **Reorganize PDF and Merge PDF** (pages you remove are really gone):
+  - **A static XFA form** goes with the pages left out. It holds every field's value a second
+    time, and it stayed in the file, also (and above all) when every form field went with its
+    pages: a cover sheet kept, the filled-in pages removed, and their values were still there.
+  - **A form field that went with its pages** is no longer kept, value and all, by a button on a
+    page that stays (one that clears, sends or hides the fields it lists).
+  - **An article** (a thread of text boxes running over several pages) whose every part was on the
+    pages left out goes, with its title and author, and a link that opened it leads nowhere.
+  - **A heading among the bookmarks** that leads nowhere itself goes once every bookmark under it
+    went with the pages left out, so its title (which named what those pages were about) no
+    longer stays in the file. A heading that opens something itself stays.
+  - **A picture only the pages left out drew** goes from the file also when a page that stays
+    paints with a pattern, sets a soft mask (transparency), has a Type 3 font or shows a comment
+    whose resources are the list every page shares, as LibreOffice writes them. Such a page
+    counted every picture of that list as its own. It goes too when the page left out draws it
+    after a small picture written into its content (an inline image) whose end PDFBox read past,
+    on the page or in a form. The same holds in **Redact PDF**.
+  - **A picture a page that stays still shows is kept** where it was emptied, when a removed page
+    drew it too: one the page draws under the name `/P` or `/Parent`, or that a check box's state
+    of that name shows; one shown through the glyph of a Type 3 font, the look of a comment, or a
+    form that takes it from the page's resources; and one the page draws after an inline image
+    whose end PDFBox read past (it ends one only where Q, EMC or S follows, and took what came
+    between for the image). The same holds in **Redact PDF**, for a picture a redacted page drew.
+- **Merge PDF:**
+  - **Page mode** no longer joins a PDF none of whose pages is in the list (removing its pages
+    one by one leaves it among the PDFs to merge): its title, author, attached files, scripts and
+    bookmarks that open a web page came along though nothing of it was asked for. Nor is the new
+    PDF said to have no password when only that PDF had one.
+  - **The merged PDF opens as its first PDF says.** A PDF that opens at its own first page
+    (LibreOffice writes that into every PDF), merged after one that says nothing, made the whole
+    open there, in the middle; so did a PDF whose pages were added in **Reorganize PDF**.
+  - **Layers show as they did.** A PDF can say which layers show by listing those that start
+    off, or by listing those that start on (all others off); merged with a PDF of the other kind,
+    one PDF's layers were hidden or shown wrongly. The same holds when **Reorganize PDF** adds
+    pages of another PDF.
+  - **A PDF whose page lists something other than a comment among its comments** (a number, as
+    a damaged PDF can) is joined, where the merge failed; also when **Reorganize PDF** adds its pages.
+- **Split PDF:**
+  - **Each part keeps only the pictures, patterns and soft masks its own pages draw.** Pages
+    often share one list of resources (LibreOffice writes every PDF so): a part took every page's
+    patterns and soft masks with it, with the text and pictures in them, and the whole list again
+    through a form that names it as its own; where each page has a list of its own that shares
+    one list of pictures with the others, a form that names that list of pictures brought every
+    page's pictures. A page whose content can't be read to its end keeps the whole list, so
+    nothing it draws can go missing.
+  - **A picture a page draws after an inline image** whose end PDFBox read past is no longer left
+    out of the page's part.
+  - **A part no longer takes along the tags of the whole PDF**, with every page's alternate text,
+    through a link that leads to a tag, nor another page's form field, value and all, through a
+    button that lists it.
+- **Compress PDF:** a picture made smaller keeps its layer, so one hidden when the PDF opens stays
+  hidden (it showed), and keeps its smoothing, rendering intent, place among the tags and
+  metadata, as **Black and white** already kept them.
+- **Document info:** a title, author, subject or keywords changed or emptied no longer stays in
+  the PDF under another name. PDFs made with Acrobat 5 and its Distiller keep each of these texts
+  three times in their XMP metadata (the author as `dc:creator`, `pdf:Author` and `xap:Author`),
+  and image tools add names of their own (`photoshop:Caption`, `tiff:Artist`). Usugami changed
+  the first and left the others, where Adobe's readers show the old text once the first has gone,
+  and where anyone who opens the file as text can read it. Now every name a field goes by is
+  removed, and the new text is written once. A field the metadata gives only under one of those
+  other names is also shown on the screen now, so it can be seen and removed. **Remove all info**
+  was not affected: it takes the whole metadata out.
+- **Excel to PDF:**
+  - **Formulas in workbooks made with Python** (openpyxl, and pandas through it) show as
+    themselves, such as `=A1*A2`, as a formula does when the file keeps no value for it. These
+    workbooks write every formula with an empty value, which Usugami took for a formula's empty
+    text, so every total in them printed as a blank cell.
+  - **Dates in workbooks from Chinese, Japanese, Korean and Thai Excel** show as dates. Those
+    versions of Excel have built-in formats of their own (58 is Chinese Excel's everyday month and
+    day), which a workbook names by number alone; Usugami knew the first 50 and showed the rest
+    as General, so a date printed as its serial number, such as 45000.
+  - **Text such as `pos_x-100_y`** keeps all its characters. Excel writes a character XML can't
+    hold as `_x000D_`, with four hexadecimal digits; Usugami also took a sign for a digit there,
+    and such text lost characters or gained a stray one.
+- **Word to PDF:** a picture cropped in a document kept in an older format (where Word writes
+  pictures as VML) shows cropped. The whole picture was squeezed into the cropped frame, so what
+  the author had cut off showed in the PDF.
+- **EPUB to PDF:** a chapter or picture whose file name has a character beyond the common ones (an
+  emoji, a rare Chinese character such as 𠮷) beside an escaped one (a space written `%20`) is
+  found in the book. Its name was read with "??" in that character's place, so the chapter was
+  left out of the PDF without a word, or the picture was missing.
+- **Translate PDF** (Usugami): one very long run of characters that looks nearly like an e-mail
+  address (tens of thousands of characters with an @ and dots, as only a PDF made to do so has) no
+  longer holds the translation up for minutes while Usugami works out that it isn't one.
+
 ## [4.0.3] - 2026-12-01
 
 ### Changed

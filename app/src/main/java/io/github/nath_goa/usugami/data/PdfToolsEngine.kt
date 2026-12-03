@@ -262,6 +262,8 @@ class PdfToolsEngine(private val context: Context) {
     /**
      * A PDF of [input]'s pages for each of [groups], named [baseName] and the pages it holds, such
      * as "Report_p3-5" (see [FileNames.pageParts]); one PDF not named [byPages] is named [baseName].
+     * Each holds nothing of the other pages' links, fields or pictures, and the fonts they share
+     * forget the letters only the other pages show, where that is certain (see FontCleanup).
      */
     fun split(
         input: PdfInput,
@@ -281,6 +283,15 @@ class PdfToolsEngine(private val context: Context) {
                 // must be cut off from.
                 val sourcePages = source.pages.toList()
                 val cutFrom = PageCleanup.Source(source, sourcePages)
+                // What each page names of the lists of resources it is drawn with (null: it can't be
+                // read with certainty), read once; and every list a page of the PDF is drawn with.
+                val readings = sourcePages.map { page -> lazy { XObjectCleanup.namedBy(page) } }
+                val pageLists = Collections.newSetFromMap(IdentityHashMap<COSDictionary, Boolean>())
+                sourcePages.mapNotNullTo(pageLists) { it.resources?.cosObject }
+                // Where a part is written first, to be read again (see below); and what its fonts'
+                // bytes are found to hold, for the next parts, which hold the same fonts.
+                val first = File(outputDir, "part.tmp")
+                val fonts = FontCleanup.Cache()
                 return groups.mapIndexed { index, pages ->
                     check()
                     require(pages.all { it in sourcePages.indices })
@@ -293,16 +304,51 @@ class PdfToolsEngine(private val context: Context) {
                             val page = sourcePages[pageIndex]
                             val imported = dest.importPage(page)
                             copies[page.cosObject] = imported.cosObject
-                            // Its resources, also when inherited, listing only the pictures and forms
-                            // it draws: pages often share one list that holds every page's.
-                            page.resources?.let { imported.resources = PDResources(XObjectCleanup.drawnOnly(page, it.cosObject)) }
+                            // Its resources, also when inherited, listing only the pictures and forms,
+                            // the patterns and the graphics states its content names: pages often
+                            // share one list that holds every page's. A page that can't be read keeps
+                            // the list whole.
+                            page.resources?.cosObject?.let { resources ->
+                                val named = readings[pageIndex].value
+                                imported.resources = PDResources(if (named == null) resources else XObjectCleanup.namedOnly(resources, named[resources]))
+                            }
                         }
                         // The copies' links, comments and form fields still lead to the source's pages,
                         // which would bring the whole source into the part. Links to the part's own
                         // pages lead to their copies instead; the others are cut.
                         PageCleanup.keepLinksWithin(dest, cutFrom, copies)
-                        PageCleanup.dropSourcePages(dest, cutFrom, check)
-                        dest.save(target)
+                        val cuts = PageCleanup.dropSourcePages(dest, cutFrom, check)
+                        // A form, a pattern or a soft mask of the part's pages that names a page's list
+                        // as its own resources gets a copy of what the part's pages name of it. Not
+                        // when one of the pages can't be read: what it names of the list isn't known.
+                        val read = pages.map { readings[it].value }
+                        if (read.all { it != null }) XObjectCleanup.narrowLists(dest, pageLists, read.map { it!! }, cuts, check)
+                        // What was cut from what the part shares with the source, a later part may need.
+                        try {
+                            dest.save(first)
+                        } finally {
+                            cuts.putBack()
+                        }
+                    }
+                    // The part's fonts forget every letter its own pages don't show: the source's
+                    // pages shared them, and a font's map can spell out the other pages' text. Not
+                    // in the part as made: it holds the source's very fonts, which the next parts
+                    // need whole. Read again from the file, they are its own (see FontCleanup.forget).
+                    try {
+                        load(first, "").use { own ->
+                            FontCleanup.forget(own, own.pages.toList(), emptyList(), everyFont = true, cache = fonts, check = check)
+                            own.save(target)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        // A part that can't be read again or written (out of memory, say): the part
+                        // as made, its fonts whole, as the clean-up leaves a font it can't finish.
+                        if (e !is Exception && e !is OutOfMemoryError && e !is StackOverflowError) throw e
+                        target.delete()
+                        if (!first.renameTo(target)) throw e
+                    } finally {
+                        first.delete()
                     }
                     PdfFile(target, pages.size, 0)
                 }
@@ -313,7 +359,13 @@ class PdfToolsEngine(private val context: Context) {
         }
     }
 
-    /** [pages] null means concatenate complete documents in [inputs] order. */
+    /**
+     * [pages] null means concatenate complete documents in [inputs] order. With [pages], a PDF none
+     * of whose pages is among them isn't joined at all: its title and author, attached files,
+     * scripts and bookmarks to web pages would come along though nothing of it was asked for. The
+     * screen leaves such a PDF among [inputs] when its pages are removed from the list one by one.
+     * The result opens as the first PDF joined says, and layers show as they did (see [append]).
+     */
     fun merge(inputs: List<PdfInput>, pages: List<PdfPageRef>?, fileName: String, check: () -> Unit = {}): PdfFile {
         require(inputs.size >= 2)
         clearOutput()
@@ -327,13 +379,15 @@ class PdfToolsEngine(private val context: Context) {
                 // are in place: joining leaves them wrong, numbering the pages of one without labels
                 // on from the PDF before it, or leaving those before the first labels without any.
                 val labels = IdentityHashMap<COSDictionary, PageLabeling.Label>()
+                val wanted = pages?.mapTo(HashSet()) { it.inputId }
                 for (input in inputs) {
+                    if (wanted != null && input.id !in wanted) continue
                     check()
                     val start = dest.numberOfPages
                     offsets[input.id] = start
                     loadUnmarked(input.file, input.password).use { source ->
                         val own = PageLabeling.of(source)
-                        CjkFormFonts.append(merger, dest, source)
+                        append(merger, dest, source)
                         if (own != null) labels += PageLabeling.byPage((start until dest.numberOfPages).map(dest::getPage), own)
                     }
                 }
@@ -363,6 +417,68 @@ class PdfToolsEngine(private val context: Context) {
     }
 
     /**
+     * Joins [source], a PDF read for this alone, onto [dest], as Merge and Reorganize do (see
+     * [CjkFormFonts.append]). How [dest] opens (/OpenAction) is the first PDF's to say: PDFMergerUtility
+     * takes it from the first PDF that says anything, so a PDF that opens at its own first page
+     * (LibreOffice writes that into every PDF), joined after one that says nothing or added to a
+     * PDF in Reorganize, made the whole open there, in the middle. And layers show as they did (see
+     * [alignLayers]).
+     */
+    private fun append(merger: PDFMergerUtility, dest: PDDocument, source: PDDocument) {
+        val catalog = dest.documentCatalog.cosObject
+        // Merge's first PDF; never one added to a PDF in Reorganize.
+        val starts = dest.numberOfPages == 0
+        val opened = catalog.getDictionaryObject(COSName.OPEN_ACTION) != null
+        alignLayers(dest, source)
+        // PDFBox refuses a page whose list of annotations holds what isn't one (a number, say),
+        // which viewers pass over. [source] is read for this join alone: it can be changed.
+        for (page in source.pages) {
+            val annotations = page.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray ?: continue
+            for (i in annotations.size() - 1 downTo 0) annotations.getObject(i)?.let { if (it !is COSDictionary) annotations.remove(i) }
+        }
+        CjkFormFonts.append(merger, dest, source)
+        if (!starts && !opened) catalog.removeItem(COSName.OPEN_ACTION)
+    }
+
+    /**
+     * There are two ways to say which layers show when a PDF opens: every layer but those listed
+     * off, or (/BaseState /OFF) none but those listed on. PDFMergerUtility joins two PDFs' layers
+     * entry by entry, and one PDF's way then hid or showed the other's layers: of [dest] and
+     * [source], the one that says it the second way is put the first way before (see [listedOff]).
+     */
+    private fun alignLayers(dest: PDDocument, source: PDDocument) {
+        val destLayers = dest.documentCatalog.cosObject.getDictionaryObject(COSName.OCPROPERTIES) as? COSDictionary ?: return
+        val sourceLayers = source.documentCatalog.cosObject.getDictionaryObject(COSName.OCPROPERTIES) as? COSDictionary ?: return
+        if (startsOff(destLayers) == startsOff(sourceLayers)) return
+        // [source] is read for this join alone: it can be changed.
+        val off = if (startsOff(destLayers)) destLayers else sourceLayers
+        off.setItem(COSName.D, listedOff(off))
+    }
+
+    /** Whether [layers] (/OCProperties) start with every layer off but those listed on (/BaseState /OFF). */
+    private fun startsOff(layers: COSDictionary): Boolean =
+        (layers.getDictionaryObject(COSName.D) as? COSDictionary)?.getCOSName(COSName.BASE_STATE) == COSName.OFF
+
+    /**
+     * The starting state of [layers] that are off but for those listed on, said the other way
+     * round: a copy of their /D without /BaseState (every layer on), its /OFF listing every layer
+     * that /ON doesn't. It shows the same layers, and still does once another PDF's are joined to it.
+     */
+    private fun listedOff(layers: COSDictionary): COSDictionary {
+        val config = layers.getDictionaryObject(COSName.D) as COSDictionary
+        val on = Collections.newSetFromMap(IdentityHashMap<COSBase, Boolean>())
+        (config.getDictionaryObject(COSName.ON) as? COSArray)?.let { listed -> for (i in 0 until listed.size()) listed.getObject(i)?.let(on::add) }
+        val off = COSArray()
+        (layers.getDictionaryObject(COSName.OCGS) as? COSArray)?.let { groups ->
+            for (i in 0 until groups.size()) if (groups.getObject(i) !in on) off.add(groups.get(i))
+        }
+        return COSDictionary(config).apply {
+            removeItem(COSName.BASE_STATE)
+            setItem(COSName.OFF, off)
+        }
+    }
+
+    /**
      * Joins the PDFs in [files] into [target], in order, letting [edit] add to the whole (such as
      * bookmarks) before it is saved. For PDFs Usugami made itself in parts.
      */
@@ -383,8 +499,10 @@ class PdfToolsEngine(private val context: Context) {
     /**
      * Saves [main] with the pages in [pages]' order: its own pages, pages of [extras] (other PDFs
      * the user added) and blank pages, each turned as it says. Pages left out are really gone: their
-     * bookmarks, form fields and links to them go too. [main]'s bookmarks, form, tags and document
-     * details are kept; an extra PDF's come along with its pages, as in Merge. Each page keeps its label.
+     * bookmarks, form fields and links to them go too, and the fonts the pages kept share with them
+     * forget the letters only they showed (see [PageCleanup.dropRemovedPages]). [main]'s bookmarks,
+     * form, tags and document details are kept; an extra PDF's come along with its pages, as in
+     * Merge. Each page keeps its label.
      *
      * While [pages] are [main]'s own pages in the order they have there (some turned, some left out,
      * none moved or added) and its page tree lists each page once, the page tree is left as it is:
@@ -413,7 +531,8 @@ class PdfToolsEngine(private val context: Context) {
      * The in-place path, what 1.6.5's two page tools did: the pages of [doc] ([all]) that [pages] leaves
      * out are taken out of its page tree, their bookmarks, form fields and links to them with them,
      * and the pages it turns get their /Rotate changed. Nothing else of a page or of the page tree
-     * changes. The pages left keep their labels (see [PageLabeling]).
+     * changes, but for the letters the fonts forget (see [PageCleanup.dropRemovedPages]). The pages
+     * left keep their labels (see [PageLabeling]).
      */
     private fun turnAndRemove(doc: PDDocument, all: List<PDPage>, pages: List<PdfPageRef>, check: () -> Unit) {
         require(pages.all { it.page in all.indices && it.rotation % 90 == 0 })
@@ -453,7 +572,7 @@ class PdfToolsEngine(private val context: Context) {
             val start = doc.numberOfPages
             loadUnmarked(extra.file, extra.password).use { source ->
                 val own = PageLabeling.of(source)
-                CjkFormFonts.append(merger, doc, source)
+                append(merger, doc, source)
                 sources[extra.id] = (start until doc.numberOfPages).map(doc::getPage)
                 if (own != null) labels?.putAll(PageLabeling.byPage(sources.getValue(extra.id), own))
             }
@@ -1052,6 +1171,7 @@ class PdfToolsEngine(private val context: Context) {
                             if (gray == null) {
                                 val replacement = JPEGFactory.createFromImage(doc, bitmap, level.quality)
                                 if ((replacement.cosObject as COSStream).length < originalLength) {
+                                    keepDictionary(obj, replacement)
                                     done[stream] = replacement
                                     resources.put(name, replacement)
                                 }
@@ -1063,12 +1183,7 @@ class PdfToolsEngine(private val context: Context) {
                                 val inColor = !isGrayPicture(obj)
                                 val replacement = gray.jpeg(bitmap, level.quality)
                                 if ((replacement.cosObject as COSStream).length < originalLength || (inColor && obj.suffix == "jpg")) {
-                                    // Beyond its pixels the picture's dictionary stays: its layer (/OC, so a picture
-                                    // hidden by default stays hidden), /Interpolate, /Intent, its place in the tagged
-                                    // structure and its metadata.
-                                    for (key in listOf(COSName.OC, COSName.INTERPOLATE, COSName.INTENT, COSName.STRUCT_PARENT, COSName.METADATA)) {
-                                        obj.cosObject.getItem(key)?.let { replacement.cosObject.setItem(key, it) }
-                                    }
+                                    keepDictionary(obj, replacement)
                                     done[stream] = replacement
                                     resources.put(name, replacement)
                                     if (inColor) gray.turnedGray(replacement.cosObject)
@@ -1086,6 +1201,17 @@ class PdfToolsEngine(private val context: Context) {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Gives [replacement], the smaller picture Compress puts in [original]'s place, what of
+     * [original]'s dictionary goes beyond its pixels: its layer (/OC, so a picture hidden by default
+     * stays hidden), /Interpolate, /Intent, its place in the tagged structure and its metadata.
+     */
+    private fun keepDictionary(original: PDImageXObject, replacement: PDImageXObject) {
+        for (key in listOf(COSName.OC, COSName.INTERPOLATE, COSName.INTENT, COSName.STRUCT_PARENT, COSName.METADATA)) {
+            original.cosObject.getItem(key)?.let { replacement.cosObject.setItem(key, it) }
         }
     }
 
