@@ -36,27 +36,32 @@ All notable changes to Usugami are listed here. The format is based on
   for a font without a space of its own, such as TeX's bitmap fonts, whose widths set how wide a
   copied-out space is), and, in the TrueType fonts where a letter leads to its glyph beyond doubt
   (as LibreOffice, ReportLab and most PDF libraries embed them) and in Type 3 fonts, their glyphs
-  are emptied; the space stays. A font only the removed pages showed text with is emptied. Every
+  are emptied; the space stays (in a font whose list gives no space, code 32 keeps the width and
+  glyph PDFBox sizes the space by, but its letter leaves the list where only the removed pages
+  showed it). A font only the removed pages showed text with is emptied. Every
   page that stays looks and copies out exactly as before; a font that isn't fully understood is left
   as it was, and so is every font when a page that stays can't be read with certainty. The fonts a
   form lists for its fields, and those the look of a field or of a free-text comment is drawn with,
   are kept whole (a viewer draws the field again with them as a value is typed in); so are a font's
   widths where those left would all be one (a viewer would then draw a font that isn't embedded with
-  all letters as wide), and the names of a font's letters where without them PDFBox would take it
-  for another kind of font. A list of letters none of which would be left keeps one code of the
-  removed letters, giving no letter (a viewer takes an empty list for none, and finds the letters
-  another way). Split PDF takes longer for it: about a third longer for 300 pages split into single
+  all letters as wide), the width Firefox's viewer (pdf.js) takes for a Type 1 font's space (it draws
+  a letter the font has no name for as wide, so the words of a page that stays would move), and the
+  names of a font's letters where without them PDFBox would take it for another kind of font. A
+  list of letters none of which would be left keeps one code of the removed letters, giving no
+  letter (a viewer takes an empty list for none, and finds the letters another way). Split PDF
+  takes longer for it: about a third longer for 300 pages split into single
   pages, and up to ten times as long where a PDF embeds a large font whole (such as a Chinese font
   of 20 MB), whose parts then keep only their own letters of it (156 KB a part instead of 11.7 MB).
 - **Redact PDF:**
   - **Form fields and comments of a redacted page** leave nothing of themselves in the file. A
     button on a page that stays that resets, sends or hides fields it lists, or a link that hides a
     comment, kept the field or comment it named in the PDF, value and all, where anyone who opens
-    the file as text could read it. Now what goes is emptied where it is. Such a list keeps its
-    entry, now empty, so a button that resets some fields doesn't come to reset all of them. A
-    field of a redacted page that the form's own list doesn't lead to (as in a PDF whose pages were
-    copied from another) goes too, and a comment that a page that stays lists as well stays as it
-    was.
+    the file as text could read it. Now what goes is emptied where it is, also a field with no
+    name of its own, only a tooltip, an export name, a default or rich value, or choices. Such a
+    list keeps its entry, now empty, so a button that resets some fields doesn't come to reset all
+    of them. A field of a redacted page that the form's own list doesn't lead to (as in a PDF whose
+    pages were copied from another) goes too, and a comment that a page that stays lists as well
+    stays as it was.
   - **A page the PDF lists twice** (two pages on the screen, one page in the file) is blacked out
     wherever boxes were drawn on either of the two. Only the boxes of the last one were painted, so
     what was boxed on the other showed again, on both.
@@ -90,11 +95,15 @@ All notable changes to Usugami are listed here. The format is based on
     whose resources are the list every page shares, as LibreOffice writes them. Such a page
     counted every picture of that list as its own. It goes too when the page left out draws it
     after a small picture written into its content (an inline image) whose end PDFBox read past,
-    on the page or in a form. The same holds in **Redact PDF**.
+    on the page or in a form. The same holds in **Redact PDF**. What such patterns, soft masks and
+    fonts draw is read once for all the pages that stay, not again for each: a PDF of 2000 such
+    pages took two to three times as long to reorganize or redact.
   - **A picture a page that stays still shows is kept** where it was emptied, when a removed page
     drew it too: one the page draws under the name `/P` or `/Parent`, or that a check box's state
     of that name shows; one shown through the glyph of a Type 3 font, the look of a comment, or a
-    form that takes it from the page's resources; and one the page draws after an inline image
+    form that takes it from the page's resources; one the glyph of a Type 3 font draws that a
+    field's look writes with (a viewer writes a button's caption or a value typed with it again);
+    and one the page draws after an inline image
     whose end PDFBox read past (it ends one only where Q, EMC or S follows, and took what came
     between for the image). The same holds in **Redact PDF**, for a picture a redacted page drew.
 - **Merge PDF:**
@@ -117,10 +126,19 @@ All notable changes to Usugami are listed here. The format is based on
     patterns and soft masks with it, with the text and pictures in them, and the whole list again
     through a form that names it as its own; where each page has a list of its own that shares
     one list of pictures with the others, a form that names that list of pictures brought every
-    page's pictures. A page whose content can't be read to its end keeps the whole list, so
-    nothing it draws can go missing.
+    page's pictures, and so did a list of pictures that the forms, patterns or soft masks of
+    several pages share in their own resources. Such a list stays whole where only the part's own
+    pages use it, where only forms, patterns or fonts they draw hold it, and where they don't draw
+    with it at all (such as the pictures of a Type 3 font that a field keeps but doesn't write in).
+    A page whose content can't be read to its end keeps the whole list, so nothing it draws can go
+    missing. A list of pictures that is also a page's list of fonts or of colour spaces (one list
+    can be both) is cut only as the pictures: the fonts and colour spaces stay whole, with all
+    else the list holds, so the page keeps its text and its colours.
   - **A picture a page draws after an inline image** whose end PDFBox read past is no longer left
     out of the page's part.
+  - **What a hidden layer holds stays hidden.** A part had none of the PDF's layers, so what a
+    layer that is off when the PDF opens holds (drafts, notes, a second language) was drawn on the
+    part's pages. Each part now has the PDF's layers as they are, as Merge PDF keeps them.
   - **A part no longer takes along the tags of the whole PDF**, with every page's alternate text,
     through a link that leads to a tag, nor another page's form field, value and all, through a
     button that lists it.

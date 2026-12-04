@@ -15,6 +15,7 @@ import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSFloat
+import com.tom_roush.pdfbox.cos.COSInputStream
 import com.tom_roush.pdfbox.cos.COSInteger
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSNull
@@ -23,10 +24,12 @@ import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDStream
 import com.tom_roush.pdfbox.pdmodel.documentinterchange.logicalstructure.PDStructureElement
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.interactive.action.PDActionURI
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink
@@ -46,6 +49,7 @@ import io.github.nath_goa.usugami.data.PdfInput
 import io.github.nath_goa.usugami.data.PdfPageRef
 import io.github.nath_goa.usugami.data.PdfToolsEngine
 import io.github.nath_goa.usugami.data.ToolJob
+import io.github.nath_goa.usugami.data.XObjectCleanup
 import io.github.nath_goa.usugami.ui.PdfTool
 import io.github.nath_goa.usugami.ui.PdfToolsViewModel
 import io.github.nath_goa.usugami.ui.SplitMode
@@ -59,8 +63,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /** Reorganize PDF and Flatten PDF, checked by reading the result back and by rendering it. */
 class PageToolsDeviceTest {
@@ -1525,6 +1532,26 @@ class PageToolsDeviceTest {
         assertEquals("The usual way second", each, shown(engine.merge(listOf(other, usual), null, "usual_second").file))
     }
 
+    /** Split: a part had none of the source's layers, and drew what a layer the source hides holds. */
+    @Test fun aPartHidesWhatTheLayersHide() {
+        val file = made("layers.pdf")
+        PDDocument().use { doc ->
+            val shown = dict("Type" to COSName.OCG, "Name" to COSString("Drawing"))
+            val hidden = dict("Type" to COSName.OCG, "Name" to COSString("Drawing drafts"))
+            val resources = dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject), "Properties" to dict("L" to shown, "H" to hidden))
+            page(doc, "PAGE ONE", "/OC /L BDC 0 g 100 300 200 200 re f EMC /OC /H BDC 0 g 100 600 200 100 re f EMC", resources)
+            page(doc, "PAGE TWO")
+            doc.documentCatalog.cosObject.setItem(COSName.OCPROPERTIES, dict("OCGs" to array(shown, hidden), "D" to dict("OFF" to array(hidden), "Order" to array(shown, hidden))))
+            doc.save(file)
+        }
+        val source = import(file)
+        fun dark(pixel: Int) = Color.red(pixel) < 80 && Color.green(pixel) < 80 && Color.blue(pixel) < 80
+        /** Whether page 1 of [pdf] draws its layer's square, and its drafts' square. */
+        fun squares(pdf: File) = render(pdf, 0).let { listOf(count(it, 100, 300, 300, 500, ::dark) > 0, count(it, 100, 600, 300, 700, ::dark) > 0) }
+        assertEquals("The source draws its layer and not its drafts", listOf(true, false), squares(source.file))
+        assertEquals("So does its part", listOf(true, false), squares(engine.split(source, listOf(listOf(0)), "layers").single().file))
+    }
+
     /**
      * Content without resources of its own takes the page's: the glyph of a Type 3 font, the look
      * of an annotation, and (for some viewers) a form that asks for a name its own list lacks. A
@@ -1605,6 +1632,93 @@ class PageToolsDeviceTest {
         val everything = everythingIn(result)
         assertFalse("Page 2 removed: its photo is still in the file", everything.contains("GONE PHOTO"))
         assertTrue("The picture page 1 paints with stays", everything.contains("KEPT IMAGE"))
+        assertTrue("Page 1 looks as it did", render(result, 0).sameAs(render(source.file, 0)))
+    }
+
+    /**
+     * Pages that share one list of resources (as LibreOffice writes them) whose Type 3 font, pattern
+     * and soft mask name that list as their own: what those draw was read again for each page that
+     * stays, so Reorganize and Redact of a long PDF took seconds (7 s for 2000 pages on an emulator).
+     * It is read once for all of them, and the removed page's photo still goes.
+     */
+    @Test fun whatThePagesThatStayShareIsReadOnceForAllOfThem() {
+        PDDocument().use { doc ->
+            var reads = 0
+            val shared = COSDictionary()
+            val list = COSObject(shared)
+            // A glyph that counts how often it is read.
+            val glyph = object : COSStream() {
+                override fun createInputStream(): COSInputStream = super.createInputStream().also { reads++ }
+            }.apply { createOutputStream().use { it.write("500 0 d0 0 0 300 600 re f".toByteArray()) } }
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 1000, 1000), "FontMatrix" to numbers(0.001f, 0, 0, 0.001f, 0, 0),
+                "CharProcs" to dict("g" to glyph), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(33), name("g"))),
+                "FirstChar" to COSInteger.get(33), "LastChar" to COSInteger.get(33), "Widths" to numbers(500), "Resources" to list,
+            )
+            val cell = stream(
+                doc, "0 0 6 6 re f",
+                "Type" to COSName.PATTERN, "PatternType" to COSInteger.ONE, "PaintType" to COSInteger.ONE, "TilingType" to COSInteger.ONE,
+                "BBox" to numbers(0, 0, 12, 12), "XStep" to COSInteger.get(12), "YStep" to COSInteger.get(12), "Resources" to list,
+            )
+            val mask = dict(
+                "Type" to COSName.EXT_G_STATE,
+                "SMask" to dict(
+                    "Type" to COSName.MASK, "S" to COSName.LUMINOSITY,
+                    "G" to form(doc, "1 g 0 0 600 850 re f", numbers(0, 0, 600, 850), "Group" to dict("S" to COSName.TRANSPARENCY, "CS" to COSName.DEVICEGRAY), "Resources" to list),
+                ),
+            )
+            val photo = picture(doc, "GONE PHOTO")
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3))
+            shared.setItem(COSName.XOBJECT, dict("Gone" to photo))
+            shared.setItem(COSName.PATTERN, dict("P1" to cell))
+            shared.setItem(COSName.EXT_G_STATE, dict("GS1" to mask))
+            val first = page(doc, "PAGE ONE", "q 200 0 0 100 100 300 cm /Gone Do Q", list)
+            repeat(200) { page(doc, "PAGE ${it + 2}", "BT /T3 12 Tf 72 700 Td (!) Tj ET /Pattern cs /P1 scn 72 600 100 50 re f q /GS1 gs 0 g 72 500 100 50 re f Q", list) }
+            val drawn = Collections.newSetFromMap(IdentityHashMap<COSBase, Boolean>())
+            XObjectCleanup.drawnBy(first, drawn)
+            reads = 0
+            XObjectCleanup.emptyUnused(doc, drawn, doc.pages.drop(1)) {}
+            assertEquals("The glyph is read once for the 200 pages that stay", 1, reads)
+            assertEquals("Page 1's photo is emptied", 1, photo.getInt(COSName.WIDTH))
+        }
+    }
+
+    /**
+     * A push button of a page that stays writes its caption in a Type 3 font of its look's list,
+     * the list every page shares, whose glyph draws a picture the removed page drew too. A viewer
+     * draws the caption again with that font (as the button is pressed, or the form asks it to),
+     * which FontCleanup keeps whole for it: the glyph's picture was emptied all the same. It stays,
+     * and the removed page's photo still goes.
+     */
+    @Test fun aButtonsType3FontKeepsWhatItsGlyphsDraw() {
+        val file = made("button_type3.pdf")
+        PDDocument().use { doc ->
+            val shared = COSDictionary()
+            val list = COSObject(shared)
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 100, 100), "FontMatrix" to numbers(0.01f, 0, 0, 0.01f, 0, 0),
+                "CharProcs" to dict("a" to stream(doc, "100 0 d0 q 100 0 0 100 0 0 cm /Kept Do Q")), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(97), name("a"))),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(97), "Widths" to numbers(100), "Resources" to list,
+            )
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3))
+            shared.setItem(COSName.XOBJECT, dict("Kept" to picture(doc, "KEPT IMAGE"), "Icon" to picture(doc, "ICON IMAGE"), "Gone" to picture(doc, "GONE PHOTO")))
+            val first = page(doc, "PAGE ONE", "", list)
+            val icon = form(doc, "q 50 0 0 50 0 0 cm /Icon Do Q", numbers(0, 0, 50, 50), "Resources" to list)
+            val button = widget(
+                first, 600, "FT" to COSName.BTN, "Ff" to COSInteger.get(65536), "T" to COSString("button"), "DA" to COSString("/T3 12 Tf 0 g"),
+                "MK" to dict("I" to icon, "CA" to COSString("a")), "AP" to dict("N" to icon),
+            )
+            first.cosObject.setItem(COSName.ANNOTS, array(button))
+            PDAcroForm(doc).also { doc.documentCatalog.acroForm = it }.cosObject.setItem(COSName.FIELDS, array(button))
+            page(doc, "PAGE TWO", "q 200 0 0 100 100 300 cm /Gone Do Q q 100 0 0 50 100 500 cm /Kept Do Q", list)
+            doc.save(file)
+        }
+        val source = import(file)
+        val result = engine.reorganize(source, emptyList(), pagesOf(source, 0), "button_type3").file
+        val everything = everythingIn(result)
+        assertFalse("Page 2 removed: its photo is still in the file", everything.contains("GONE PHOTO"))
+        assertTrue("The button's icon stays", everything.contains("ICON IMAGE"))
+        assertTrue("The picture the glyph of the button's font draws stays", everything.contains("KEPT IMAGE"))
         assertTrue("Page 1 looks as it did", render(result, 0).sameAs(render(source.file, 0)))
     }
 
@@ -1716,6 +1830,137 @@ class PageToolsDeviceTest {
         assertTrue("The part of page 1 has its logo", first.contains("PAGE1 LOGO IMAGE"))
         assertTrue("Page 1 looks in its part as it did", render(parts[0].file, 0).sameAs(render(source.file, 0)))
         assertTrue("The part of page 2 has its photo", everythingIn(parts[1].file).contains("PAGE2 PHOTO"))
+    }
+
+    /**
+     * Split: each page has a list of pictures of its own, holding a form whose own resources name
+     * the list of pictures every page's form draws from. Only the lists the pages' lists hold were
+     * cut down to a part's pages: a part took every page's picture through its form.
+     */
+    @Test fun aPartTakesNoOtherPagesPictureThroughItsFormsOwnList() {
+        val file = made("forms_pictures.pdf")
+        PDDocument().use { doc ->
+            val pictures = COSObject(dict("Logo" to picture(doc, "PAGE1 LOGO IMAGE"), "Photo" to picture(doc, "PAGE2 PHOTO")))
+            fun drawing(name: String) = form(doc, "q 100 0 0 50 0 0 cm /$name Do Q", numbers(0, 0, 100, 50), "Resources" to dict("XObject" to pictures))
+            val font = dict("F1" to PDType1Font.HELVETICA.cosObject)
+            page(doc, "PAGE ONE", "q 1 0 0 1 100 600 cm /Fm Do Q", dict("Font" to font, "XObject" to dict("Fm" to drawing("Logo"))))
+            page(doc, "PAGE TWO", "q 1 0 0 1 100 300 cm /Fm Do Q", dict("Font" to font, "XObject" to dict("Fm" to drawing("Photo"))))
+            doc.save(file)
+        }
+        val source = import(file)
+        val parts = engine.split(source, listOf(listOf(0), listOf(1)), "forms_pictures")
+        val (first, second) = parts.map { everythingIn(it.file) }
+        assertTrue("The part of page 1 has its logo, and not page 2's photo", first.contains("PAGE1 LOGO IMAGE") && !first.contains("PAGE2 PHOTO"))
+        assertTrue("The part of page 2 has its photo, and not page 1's logo", second.contains("PAGE2 PHOTO") && !second.contains("PAGE1 LOGO IMAGE"))
+        for (index in 0..1) assertTrue("Page ${index + 1} looks in its part as it did", render(parts[index].file, 0).sameAs(render(source.file, index)))
+    }
+
+    /**
+     * Split: a text field's look holds, in fonts of its own, a Type 3 font it doesn't write in, and
+     * the page outside the part does write in it. The font stays whole for the field, but the list
+     * of pictures of its own resources was cut to what the part's pages draw of it, which is
+     * nothing: the picture its glyph draws went. A list the part's pages never read with stays whole.
+     */
+    @Test fun aFieldsType3FontKeepsWhatItsGlyphDrawsInAPart() {
+        val file = made("field_type3.pdf")
+        PDDocument().use { doc ->
+            val pictures = COSObject(dict("Pic" to picture(doc, "FIELD GLYPH IMAGE")))
+            val type3 = dict(
+                "Type" to COSName.FONT, "Subtype" to COSName.TYPE3, "FontBBox" to numbers(0, 0, 100, 100), "FontMatrix" to numbers(0.01f, 0, 0, 0.01f, 0, 0),
+                "CharProcs" to dict("a" to stream(doc, "100 0 d0 q 100 0 0 100 0 0 cm /Pic Do Q")), "Encoding" to dict("Type" to COSName.ENCODING, "Differences" to array(COSInteger.get(97), name("a"))),
+                "FirstChar" to COSInteger.get(97), "LastChar" to COSInteger.get(97), "Widths" to numbers(100), "Resources" to COSObject(dict("XObject" to pictures)),
+            )
+            val first = page(doc, "PAGE ONE")
+            page(doc, "PAGE TWO", "BT /T3 60 Tf 100 500 Td (a) Tj ET", dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject, "T3" to type3)))
+            val look = form(doc, "/Tx BMC EMC", numbers(0, 0, 228, 20), "Resources" to dict("Font" to dict("T3" to type3)))
+            val field = widget(first, 600, "FT" to COSName.TX, "T" to COSString("glyphs"), "DA" to COSString("/T3 12 Tf 0 g"), "AP" to dict("N" to look))
+            first.cosObject.setItem(COSName.ANNOTS, array(field))
+            PDAcroForm(doc).also { doc.documentCatalog.acroForm = it }.cosObject.setItem(COSName.FIELDS, array(field))
+            doc.save(file)
+        }
+        val source = import(file)
+        val parts = engine.split(source, listOf(listOf(0), listOf(1)), "field_type3")
+        assertTrue("The part of page 1 keeps the picture the glyph of its field's font draws", everythingIn(parts[0].file).contains("FIELD GLYPH IMAGE"))
+        assertTrue("Page 1 looks in its part as it did", render(parts[0].file, 0).sameAs(render(source.file, 0)))
+    }
+
+    /**
+     * Split: to find whether pages outside a part draw with a list of pictures a form of the part
+     * holds as its own, every page of the PDF was read, also where the form holds that list in
+     * itself or is all that holds it, so that no other can draw with it: the part of one page of a
+     * long PDF of figures took two to twelve times as long. Each page read lets the split stop
+     * there if it is cancelled, which counts them: the part's own page is the only one read now,
+     * and its figure keeps its list whole, the picture it doesn't draw too.
+     */
+    @Test fun aPartOfOnePageReadsNoOtherPage() {
+        val file = made("one_of_many.pdf")
+        PDDocument().use { doc ->
+            val shared = COSDictionary()
+            val pictures = COSDictionary()
+            shared.setItem(COSName.FONT, dict("F1" to PDType1Font.HELVETICA.cosObject))
+            shared.setItem(COSName.XOBJECT, pictures)
+            val list = COSObject(shared)
+            repeat(80) { index ->
+                pictures.setItem(name("Photo$index"), picture(doc, "PHOTO $index"))
+                // A form's own resources, in itself on even pages, by a reference on odd ones.
+                val own = dict("ExtGState" to dict("Half" to dict("ca" to COSFloat(0.5f))), "XObject" to dict("Im" to picture(doc, "FIGURE $index"), "Spare" to picture(doc, "SPARE $index")))
+                pictures.setItem(name("Figure$index"), form(doc, "q /Half gs 100 0 0 50 0 0 cm /Im Do Q", numbers(0, 0, 100, 50), "Resources" to if (index % 2 == 0) own else COSObject(own)))
+                page(doc, "PAGE ${index + 1}", "q 200 0 0 100 100 300 cm /Photo$index Do Q q 1 0 0 1 100 500 cm /Figure$index Do Q", list)
+            }
+            doc.save(file)
+        }
+        val source = import(file)
+        for (index in listOf(40, 41)) {
+            var checks = 0
+            val part = engine.split(source, listOf(listOf(index)), "one_of_many", false) { checks++ }.single().file
+            assertTrue("The part of page ${index + 1} was ready to stop $checks times, as if it read the other pages", checks < 20)
+            val everything = everythingIn(part)
+            assertTrue("The part of page ${index + 1} has its photo and all its figure holds", listOf("PHOTO", "FIGURE", "SPARE").all { everything.contains("$it $index") })
+            assertFalse("The part of page ${index + 1} has the next page's figure", everything.contains("FIGURE ${index + 1}"))
+            assertTrue("Page ${index + 1} looks in its part as it did", render(part, 0).sameAs(render(source.file, index)))
+        }
+    }
+
+    /**
+     * Split: one dictionary can be a list's fonts, colour spaces and pictures at once, or one page's
+     * fonts and another page's pictures. Cut down to a part's pictures wherever it was met, it took
+     * from a page of the part its font and its colour space, with the other page's picture.
+     */
+    @Test fun aListOfPicturesThatIsAlsoTheFontsKeepsTheFonts() {
+        val ttf = listOf("NotoSerif-Regular.ttf", "CutiveMono.ttf", "ComingSoon.ttf").map { File("/system/fonts", it) }.firstOrNull { it.isFile }
+        assumeTrue("No plain TrueType font on this phone", ttf != null)
+        val file = made("fonts_and_pictures.pdf")
+        PDDocument().use { doc ->
+            // Embedded, cut down to the letters used: no viewer has a stand-in for it.
+            val font = PDType0Font.load(doc, ttf!!).also { font -> PDPageContentStream(doc, PDPage()).use { it.setFont(font, 10f) } }
+            fun says(text: String): String {
+                text.codePoints().forEach(font::addToSubset)
+                return "BT /T 24 Tf 150 200 Td <${font.encode(text).joinToString("") { "%02X".format(it) }}> Tj ET"
+            }
+            val redOrBlue = array(COSName.INDEXED, COSName.DEVICERGB, COSInteger.ONE, COSString(byteArrayOf(-1, 0, 0, 0, 0, -1)))
+            // Each page has a list of its own, whose fonts, colour spaces and pictures are one dictionary.
+            val all = COSObject(dict("F1" to PDType1Font.HELVETICA.cosObject, "T" to font.cosObject, "CS0" to redOrBlue, "Logo" to picture(doc, "PAGE1 LOGO IMAGE"), "Photo" to picture(doc, "PAGE2 PHOTO")))
+            page(doc, "PAGE ONE", "${says("Page one")} /CS0 cs 1 sc 200 400 150 150 re f q 100 0 0 50 100 600 cm /Logo Do Q", dict("Font" to all, "ColorSpace" to all, "XObject" to all))
+            page(doc, "PAGE TWO", "${says("Page two")} q 200 0 0 100 100 300 cm /Photo Do Q", dict("Font" to all, "ColorSpace" to all, "XObject" to all))
+            // One dictionary that is page 3's fonts and page 4's pictures.
+            val both = COSObject(dict("F1" to PDType1Font.HELVETICA.cosObject, "T" to font.cosObject, "Photo" to picture(doc, "PAGE4 PHOTO")))
+            page(doc, "PAGE THREE", says("Page three"), dict("Font" to both))
+            page(doc, "PAGE FOUR", "q 200 0 0 100 100 300 cm /Photo Do Q", dict("Font" to dict("F1" to PDType1Font.HELVETICA.cosObject), "XObject" to both))
+            doc.save(file)
+        }
+        val source = import(file)
+        val parts = engine.split(source, listOf(listOf(0), listOf(1), listOf(2), listOf(3)), "fonts_and_pictures")
+        /** The names in the list of [kind] that page 1 of [part] is drawn with. */
+        fun names(part: File, kind: COSName) = PDDocument.load(part).use { doc -> (doc.getPage(0).resources.cosObject.getDictionaryObject(kind) as? COSDictionary)?.keySet()?.map { it.name }.orEmpty() }
+        val texts = pageTexts(source.file)
+        for (index in listOf(0, 2)) {
+            assertTrue("Page ${index + 1} looks in its part as it did", render(parts[index].file, 0).sameAs(render(source.file, index)))
+            assertEquals("Page ${index + 1} copies out of its part as it did", texts[index], pageTexts(parts[index].file).single())
+        }
+        assertTrue("Page 1 keeps its fonts", names(parts[0].file, COSName.FONT).containsAll(listOf("F1", "T")))
+        assertTrue("and its colour space", names(parts[0].file, COSName.COLORSPACE).contains("CS0"))
+        assertEquals("and of the pictures its logo", listOf("Logo"), names(parts[0].file, COSName.XOBJECT))
+        assertTrue("Page 3 keeps its fonts", names(parts[2].file, COSName.FONT).containsAll(listOf("F1", "T")))
     }
 
     /**

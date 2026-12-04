@@ -44,6 +44,7 @@ import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.util.Matrix
 import java.io.File
 import java.io.IOException
+import java.util.BitSet
 import java.util.Collections
 import java.util.IdentityHashMap
 import kotlinx.coroutines.CancellationException
@@ -263,7 +264,8 @@ class PdfToolsEngine(private val context: Context) {
      * A PDF of [input]'s pages for each of [groups], named [baseName] and the pages it holds, such
      * as "Report_p3-5" (see [FileNames.pageParts]); one PDF not named [byPages] is named [baseName].
      * Each holds nothing of the other pages' links, fields or pictures, and the fonts they share
-     * forget the letters only the other pages show, where that is certain (see FontCleanup).
+     * forget the letters only the other pages show, where that is certain (see FontCleanup). Each
+     * has the source's layers, so what they hide stays hidden.
      */
     fun split(
         input: PdfInput,
@@ -288,6 +290,11 @@ class PdfToolsEngine(private val context: Context) {
                 val readings = sourcePages.map { page -> lazy { XObjectCleanup.namedBy(page) } }
                 val pageLists = Collections.newSetFromMap(IdentityHashMap<COSDictionary, Boolean>())
                 sourcePages.mapNotNullTo(pageLists) { it.resources?.cosObject }
+                // Whether pages outside a part meet a list of pictures, patterns or graphics states
+                // its forms, patterns or soft masks hold (see XObjectCleanup.Sharing): what the pages
+                // can draw with is followed once, for the first part that asks, and a page outside
+                // is read only where that can't tell.
+                val sharing = XObjectCleanup.Sharing(sourcePages, readings, check)
                 // Where a part is written first, to be read again (see below); and what its fonts'
                 // bytes are found to hold, for the next parts, which hold the same fonts.
                 val first = File(outputDir, "part.tmp")
@@ -310,19 +317,26 @@ class PdfToolsEngine(private val context: Context) {
                             // the list whole.
                             page.resources?.cosObject?.let { resources ->
                                 val named = readings[pageIndex].value
-                                imported.resources = PDResources(if (named == null) resources else XObjectCleanup.namedOnly(resources, named[resources]))
+                                imported.resources = PDResources(if (named == null) resources else XObjectCleanup.namedOnly(resources, named.named[resources]))
                             }
                         }
+                        // The layers, as the source has them (all of them, as Merge takes them): what
+                        // a layer the source hides at first stays hidden on the part's pages.
+                        source.documentCatalog.cosObject.getItem(COSName.OCPROPERTIES)?.let { dest.documentCatalog.cosObject.setItem(COSName.OCPROPERTIES, it) }
                         // The copies' links, comments and form fields still lead to the source's pages,
                         // which would bring the whole source into the part. Links to the part's own
                         // pages lead to their copies instead; the others are cut.
                         PageCleanup.keepLinksWithin(dest, cutFrom, copies)
                         val cuts = PageCleanup.dropSourcePages(dest, cutFrom, check)
                         // A form, a pattern or a soft mask of the part's pages that names a page's list
-                        // as its own resources gets a copy of what the part's pages name of it. Not
-                        // when one of the pages can't be read: what it names of the list isn't known.
+                        // as its own resources gets a copy of what the part's pages name of it, and so
+                        // does a list of pictures they share with pages outside the part. Not when one
+                        // of the pages can't be read: what it names of the list isn't known.
                         val read = pages.map { readings[it].value }
-                        if (read.all { it != null }) XObjectCleanup.narrowLists(dest, pageLists, read.map { it!! }, cuts, check)
+                        val inPart = BitSet().apply { pages.forEach(::set) }
+                        if (read.all { it != null }) {
+                            XObjectCleanup.narrowLists(dest, pageLists, read.map { it!! }, { entries, owners -> sharing.outside(entries, inPart, owners) }, cuts, check)
+                        }
                         // What was cut from what the part shares with the source, a later part may need.
                         try {
                             dest.save(first)
