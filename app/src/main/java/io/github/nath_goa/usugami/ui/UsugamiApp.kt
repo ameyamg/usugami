@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.nath_goa.usugami.R
@@ -48,6 +49,7 @@ import io.github.nath_goa.usugami.core.OutputType
 import io.github.nath_goa.usugami.core.PageGroups
 import io.github.nath_goa.usugami.core.ReadFrom
 import io.github.nath_goa.usugami.core.RecentFile
+import io.github.nath_goa.usugami.core.ResultKind
 import io.github.nath_goa.usugami.core.SharedFiles
 import io.github.nath_goa.usugami.core.SharedKind
 import io.github.nath_goa.usugami.core.ShortcutPlace
@@ -66,6 +68,7 @@ import io.github.nath_goa.usugami.data.PdfFile
 import io.github.nath_goa.usugami.data.PdfInput
 import io.github.nath_goa.usugami.data.PdfPrinting
 import io.github.nath_goa.usugami.data.PdfSaver
+import io.github.nath_goa.usugami.data.RatePrompts
 import io.github.nath_goa.usugami.data.RecentFiles
 import io.github.nath_goa.usugami.data.office.DocumentSorter
 import io.github.nath_goa.usugami.data.office.OfficeKind
@@ -75,6 +78,7 @@ import io.github.nath_goa.usugami.ui.kit.UsugamiDialog
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -183,9 +187,10 @@ fun UsugamiApp(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(vm, pdfVm, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            merge(vm.zipShares, pdfVm.zipShares).collect { intent ->
+            merge(vm.zipShares.map { it to ResultKind.IMAGES_TO_PDF }, pdfVm.zipShares.map { it to ResultKind.PDF_TOOL }).collect { (intent, of) ->
                 try {
                     context.startActivity(intent)
+                    RatePrompts.resultUsed(context, of)
                 } catch (_: ActivityNotFoundException) {
                     vm.showMessage(R.string.msg_no_share_app)
                 }
@@ -417,6 +422,16 @@ fun UsugamiApp(
             opener.notOpened()
             vm.showMessage(noApp)
         }
+    }
+
+    /**
+     * Opens the share screen for the files of the result [of], which [intent] gives, as [launch]
+     * does. Opening it counts as sharing (Usugami doesn't ask Android which app, if any, was then
+     * picked): Usugami may now ask to be rated (see RatePrompts).
+     */
+    fun shareResult(@StringRes noApp: Int, of: ResultKind, intent: () -> Intent) = launch(noApp) {
+        context.startActivity(intent())
+        RatePrompts.resultUsed(context, of)
     }
 
     fun openSourceCode() = launch(R.string.msg_no_browser) { context.startActivity(Intent(Intent.ACTION_VIEW, SOURCE_CODE_URL.toUri())) }
@@ -856,6 +871,56 @@ fun UsugamiApp(
             pdfVm.reader.closePreview()
         }
     }
+
+    // Usugami asks to be rated (see RatePrompts) once a result was saved or its share screen opened:
+    // over that result's screen, a moment later, while Usugami shows and nothing else goes on there (a
+    // save, a ZIP file, the watermark, a question, a menu, files shared on their way in).
+    val rateDue by RatePrompts.due.collectAsStateWithLifecycle()
+    var askingToRate by rememberSaveable { mutableStateOf(false) }
+    // One of the result screen's own dialog or menus is open, which Usugami doesn't see otherwise.
+    var resultOverlay by remember { mutableStateOf(false) }
+    val onResult = base.endsWith("/result")
+    // The result screen the question is for; null on every other screen.
+    var rateResult by rememberSaveable { mutableStateOf(if (onResult) base else null) }
+    // The question belongs to its result screen. A result left before it was asked isn't asked over
+    // later, on another screen or over the next result before that is saved: the question waits for
+    // the next one saved or shared. So does one whose save only ended after its screen was left (a
+    // save goes on when images shared meanwhile put the result away): whatever is due off a result
+    // screen is dropped, and RatePrompts is told whose result shows, so that a save ending over the
+    // other kind's result isn't counted. Another result can open straight over this one (a shortcut
+    // from a tool's result to Images to PDF's, which waited behind it): that is another screen too,
+    // and a question showing goes with the result it was for.
+    LaunchedEffect(base, rateDue) {
+        val now = if (onResult) base else null
+        if (now == null || (rateResult != null && rateResult != now)) {
+            RatePrompts.resultLeft()
+            askingToRate = false
+        }
+        rateResult = now
+        RatePrompts.resultShows(now?.let { if (it == "images/result") ResultKind.IMAGES_TO_PDF else ResultKind.PDF_TOOL })
+    }
+    val showing by lifecycle.currentStateAsState()
+    val rateFree = onResult && screen == base && showing.isAtLeast(Lifecycle.State.RESUMED) && !resultOverlay &&
+        progress == null && !pdfProcessing && !busySaving && !pdfSaving && zipProgress == null && pdfZipProgress == null &&
+        !marking && !pdfMarking && ocrProblem == null && fromPdfOcrProblem == null &&
+        !confirmShare && !confirmLeavePdf && confirmShortcut == null && discardWork == null &&
+        sharedFiles.isEmpty() && sharing == null && reading == null
+    LaunchedEffect(rateDue && rateFree) {
+        if (rateDue && rateFree) {
+            // Starts again whenever something comes in between: the share screen covering Usugami, say.
+            delay(RATE_WAIT_MS)
+            RatePrompts.asking()
+            askingToRate = true
+        }
+    }
+    // It also goes when files shared or a shortcut bring a question of their own (two questions never
+    // lie over each other). It isn't asked again while Usugami runs.
+    LaunchedEffect(confirmShare, confirmLeavePdf, confirmShortcut) {
+        if (confirmShare || confirmLeavePdf || confirmShortcut != null) askingToRate = false
+    }
+    // Also when it shows again with the screen after Android stopped Usugami: that is then this run's question.
+    LaunchedEffect(askingToRate) { if (askingToRate) RatePrompts.asking() }
+
     // Where shared files are going, for the screen they open in to say more are coming.
     val receivingFor = if (reading != null) "reader" else sharedRoute(SharedFiles.chosen(sharedFiles.map { it.kind }) ?: sharing)
 
@@ -1187,7 +1252,7 @@ fun UsugamiApp(
                                     if (file.isPdf) preview(file) else launch(R.string.msg_no_pdf_app) { context.startActivity(vm.viewIntent(file)) }
                                 }
                             },
-                            share = { if (vm.checkResult()) launch(R.string.msg_no_share_app) { context.startActivity(vm.shareIntent(files)) } },
+                            share = { if (vm.checkResult()) shareResult(R.string.msg_no_share_app, ResultKind.IMAGES_TO_PDF) { vm.shareIntent(files) } },
                             saveToDownloads = if (vm.canSaveToDownloads) vm::saveToDownloads else null,
                             saveAs = {
                                 if (vm.checkResult()) {
@@ -1215,6 +1280,7 @@ fun UsugamiApp(
                         markPreview = markPreview,
                         greeted = resultGreeted,
                         onGreeted = { resultGreeted = true },
+                        onOverlay = { resultOverlay = it },
                     )
                 }
                 current.endsWith("/result") -> {
@@ -1236,7 +1302,7 @@ fun UsugamiApp(
                                     if (file.isPdf) preview(file) else launch(noAppToOpen(file.type.mime)) { context.startActivity(pdfVm.viewIntent(file)) }
                                 }
                             },
-                            share = { if (pdfVm.checkResult()) launch(noAppToShare(files)) { context.startActivity(pdfVm.shareIntent(files)) } },
+                            share = { if (pdfVm.checkResult()) shareResult(noAppToShare(files), ResultKind.PDF_TOOL) { pdfVm.shareIntent(files) } },
                             saveToDownloads = if (pdfVm.canSaveToDownloads) pdfVm::saveToDownloads else null,
                             saveAs = {
                                 if (pdfVm.checkResult()) {
@@ -1259,7 +1325,7 @@ fun UsugamiApp(
                                 }
                             },
                             // Each PDF of several also has Share and Save buttons of its own.
-                            shareOne = { file -> if (pdfVm.checkResult()) launch(noAppToShare(listOf(file))) { context.startActivity(pdfVm.shareIntent(listOf(file))) } },
+                            shareOne = { file -> if (pdfVm.checkResult()) shareResult(noAppToShare(listOf(file)), ResultKind.PDF_TOOL) { pdfVm.shareIntent(listOf(file)) } },
                             saveOneToDownloads = if (pdfVm.canSaveToDownloads) pdfVm::saveOneToDownloads else null,
                             saveOneAs = { file ->
                                 if (pdfVm.checkResult()) {
@@ -1288,6 +1354,7 @@ fun UsugamiApp(
                         text = textPreviewOf(files),
                         greeted = pdfResultGreeted,
                         onGreeted = { pdfResultGreeted = true },
+                        onOverlay = { resultOverlay = it },
                     )
                 }
                 else -> {
@@ -1420,6 +1487,33 @@ fun UsugamiApp(
     ocrProblem?.let { OcrProblemDialog(it, onDismiss = vm::dismissOcrProblem) }
     // PDF to images or text's, over its screen: no text was made, and its own switch is the way out.
     fromPdfOcrProblem?.let { OcrProblemDialog(it, retry = R.string.export_text_ocr_retry, onDismiss = { pdfVm.fromPdf.ocrProblem.value = null }) }
+
+    if (askingToRate) {
+        // Google Play for a copy Google Play installed, GitHub for every other.
+        val place = remember(context) { RatePrompts.place(context) }
+        RateDialog(
+            place = place,
+            onRate = {
+                // Once: a second tap before the dialog has gone finds it answered.
+                if (askingToRate) {
+                    // Closed first, so that a message that no app can open the page isn't hidden under it.
+                    askingToRate = false
+                    launch(R.string.msg_no_browser) {
+                        openRatePage(context, place)
+                        // Remembered once the page opens: with no app to open it, Usugami asks again another time.
+                        RatePrompts.answered(context)
+                    }
+                }
+            },
+            onLater = { askingToRate = false },
+            onNever = {
+                if (askingToRate) {
+                    askingToRate = false
+                    RatePrompts.answered(context)
+                }
+            },
+        )
+    }
 
     // The dialog belongs to the list: it goes when another screen opens (images shared meanwhile, say),
     // and when the file has left the list.

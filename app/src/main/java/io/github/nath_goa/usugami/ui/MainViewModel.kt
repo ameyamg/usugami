@@ -32,6 +32,7 @@ import io.github.nath_goa.usugami.core.PageCrop
 import io.github.nath_goa.usugami.core.PageGroups
 import io.github.nath_goa.usugami.core.PageLook
 import io.github.nath_goa.usugami.core.ReadFrom
+import io.github.nath_goa.usugami.core.ResultKind
 import io.github.nath_goa.usugami.core.SharedFiles
 import io.github.nath_goa.usugami.core.SharedKind
 import io.github.nath_goa.usugami.core.ShortcutTarget
@@ -56,6 +57,7 @@ import io.github.nath_goa.usugami.data.PdfExporter
 import io.github.nath_goa.usugami.data.PdfFile
 import io.github.nath_goa.usugami.data.PdfOcr
 import io.github.nath_goa.usugami.data.PdfSaver
+import io.github.nath_goa.usugami.data.RatePrompts
 import io.github.nath_goa.usugami.data.ResultZip
 import io.github.nath_goa.usugami.data.SettingsStore
 import io.github.nath_goa.usugami.data.ShareInbox
@@ -2095,7 +2097,7 @@ class MainViewModel(private val app: Application, private val handle: SavedState
         if (zipper.busy) return zipBusy(uri)
         // Counted as saving, so that Back and Start over wait for it as they do for a save of the PDFs.
         startSave()
-        zipper.saveTo(files, uri, onSaved = { _saved.value = true }, finished = ::endSave)
+        zipper.saveTo(files, uri, onSaved = ::resultSaved, finished = ::endSave)
     }
 
     /** The ZIP file to go into [uri] can't be made while another is: the empty document isn't left behind. */
@@ -2110,6 +2112,12 @@ class MainViewModel(private val app: Application, private val handle: SavedState
     fun cancelZip() = zipper.cancel()
 
     fun showMessage(@StringRes res: Int) = message(res)
+
+    /** The result's PDFs, or a ZIP file of them, are saved: Usugami may now ask to be rated (see [RatePrompts]). */
+    private fun resultSaved() {
+        _saved.value = true
+        RatePrompts.resultUsed(app, ResultKind.IMAGES_TO_PDF)
+    }
 
     private fun startSave() {
         saves++
@@ -2130,7 +2138,7 @@ class MainViewModel(private val app: Application, private val handle: SavedState
         viewModelScope.launch {
             try {
                 val text = saveTurn.withLock { withContext(Dispatchers.IO) { block() } }
-                _saved.value = true
+                resultSaved()
                 _messages.send(text)
             } catch (e: CancellationException) {
                 throw e

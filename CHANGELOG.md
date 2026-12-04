@@ -6,6 +6,23 @@ All notable changes to Usugami are listed here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **A request to rate Usugami**, at most once each time Usugami is started: a moment after you save
+  the first file a tool made, or open the share screen for it, and never before, a small dialog
+  asks. Usugami installed from Google Play asks for a rating there and opens its page in the Play
+  Store app; every other copy (from GitHub, F-Droid or Obtainium, and Usugami Lite) asks for a star
+  on GitHub and opens the repository in your browser. **Not now** leaves it for the next time
+  Usugami is started; **Don't ask again** ends it, and so does opening the page with **Rate on
+  Google Play** or **Star on GitHub**, until Usugami is reinstalled or its storage cleared. To know
+  which page to offer, Usugami asks Android which app installed it, and the answer stays on the
+  phone. It is Usugami's own dialog and a link handed to another app: Google's in-app review isn't
+  used, so Usugami Lite and Usugami OCR still contain no Google code and have no internet
+  permission, and Usugami itself still opens no connection.
+- The privacy policy (Settings → About) says what the request to rate Usugami asks Android, where
+  **Rate on Google Play** and **Star on GitHub** lead, and the one thing it keeps on your phone:
+  whether you answered it for good.
+
 ### Fixed
 
 - **Redact PDF, Reorganize PDF, Merge PDF (pages) and Split PDF:** the fonts left in the file no
