@@ -14,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -150,8 +151,10 @@ internal fun FromPdfOptions(input: PdfInput, shown: PdfInput, vm: PdfToolsViewMo
     // Text recognition reads the app's language unless another is picked, as in the Convert sheet.
     val appLanguage = AppLanguage.shownIn(LocalContext.current).ocr
     var language by rememberSaveable { mutableStateOf(appLanguage) }
-    var pages by rememberSaveable(input.id) { mutableStateOf("") }
-    var name by rememberSaveable(input.id) { mutableStateOf(vm.defaultName(PdfTool.PDF_TO_IMAGES_OR_TEXT, input)) }
+    // Saved under the PDF, as Translate PDF's pages are: what rememberSaveable gives back isn't checked
+    // against its keys, so a PDF put in the place of another after Start over took its pages and name.
+    var pages by key(input.id) { rememberSaveable { mutableStateOf("") } }
+    var name by key(input.id) { rememberSaveable { mutableStateOf(vm.defaultName(PdfTool.PDF_TO_IMAGES_OR_TEXT, input)) } }
 
     // The sections that come and go carry the gap above them, so each gap opens and closes with its section.
     Column {
@@ -312,9 +315,9 @@ private fun <T> Segments(items: List<T>, selected: T, onSelect: (T) -> Unit, mod
     }
 }
 
-/** A line saying more of the choice above it, on the ground, set in from the screen margin. */
+/** A line saying more of the choice above it, on the ground, set in from the screen margin (PDF to EPUB and PDF to Word's too). */
 @Composable
-private fun Summary(@StringRes text: Int, vararg args: Any) {
+internal fun Summary(@StringRes text: Int, vararg args: Any) {
     Text(
         stringResource(text, *args),
         style = MaterialTheme.typography.bodySmall,
@@ -436,6 +439,9 @@ private fun PdfToolsViewModel.tell(res: Resources, progress: ExportProgress) {
         ExportProgress.Stage.IMAGES -> reportProgress(done, total, res.getString(R.string.export_progress_image, done + 1, total))
         ExportProgress.Stage.TEXT -> reportProgress(done, total, res.getString(R.string.export_progress_text, done + 1, total))
         ExportProgress.Stage.READ_SCANS -> reportProgress(done, total, res.getString(R.string.export_progress_scans, done + 1, total))
+        // PDF to images or text tells neither: PDF to EPUB and PDF to Word do.
+        ExportProgress.Stage.READ_PAGES -> reportProgress(done, total, res.getString(R.string.export_progress_text, done + 1, total))
+        ExportProgress.Stage.WRITE_FILE -> reportProgress(done, total, "")
         ExportProgress.Stage.DOWNLOAD_OCR -> reportProgress(
             if (total > 0) done else 0,
             100,

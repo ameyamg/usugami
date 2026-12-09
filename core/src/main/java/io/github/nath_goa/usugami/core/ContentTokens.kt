@@ -5,15 +5,24 @@ package io.github.nath_goa.usugami.core
  * reads them, for finding which codes pages show with which font (the app's FontCleanup). It never
  * stops early: anything it can't read is skipped a byte at a time, and what it then gives is
  * checked operator by operator by its caller. PDFBox's own parser is not used for this because
- * it stops quietly at a byte 0xFF and drops what it can't read inside an array, so a page might
- * seem to show less text than a viewer draws.
+ * it stops quietly at a stray control byte and drops what it can't read inside an array, so a page
+ * might seem to show less text than a viewer draws.
  */
 object ContentTokens {
     /** A name operand, such as /F1: its bytes, #xx escapes undone. */
     class Name(val bytes: ByteArray)
 
-    /** A string operand's bytes. */
-    class Str(val bytes: ByteArray)
+    /**
+     * A string operand's bytes, and where it is written in what was read: from its first byte, the
+     * ( or <, up to [to], just after its last. [sure]: every viewer reads it as these bytes, so it
+     * may be written again in another form in its place. So is a string that ends, and that is, in
+     * hex, only digits, an even number of them, with spaces between; or, as a literal string, has no
+     * carriage return of its own (the format reads it as a line feed, this as it is), no octal
+     * escape past \377 (viewers keep different bits of it), no backslash at a line's end followed by
+     * another line's end (PDFBox skips them all, the others one), and no ) inside it followed by a
+     * line's end and then / or > (PDFBox ends the string there, taking it for a string not closed).
+     */
+    class Str(val bytes: ByteArray, val from: Int = -1, val to: Int = -1, val sure: Boolean = false)
 
     /**
      * An operator and its operands: numbers (Double), [Name]s, [Str]ings, booleans, null, arrays
@@ -23,6 +32,9 @@ object ContentTokens {
     class Operation(val op: String, val args: List<Any?>)
 
     private val WHITE = BooleanArray(256).also { for (c in intArrayOf(0, 9, 10, 12, 13, 32)) it[c] = true }
+
+    /** What a hex string may hold between its digits for every viewer to skip it: white space but the null byte, which some don't. */
+    private val HEX_SPACE = BooleanArray(256).also { for (c in intArrayOf(9, 10, 12, 13, 32)) it[c] = true }
     private val DELIM = BooleanArray(256).also { for (c in "()<>[]{}/%") it[c.code] = true }
     private val NUMERIC = BooleanArray(256).also { for (c in "+-.0123456789") it[c.code] = true }
 
@@ -37,8 +49,15 @@ object ContentTokens {
     /** The operators of [bytes], in order. */
     fun read(bytes: ByteArray): List<Operation> = read(bytes, 0, bytes.size)
 
-    private fun read(bytes: ByteArray, from: Int, n: Int): List<Operation> {
-        val ops = ArrayList<Operation>()
+    /**
+     * Gives [visit] the operators of [bytes], in order, without keeping them: a large drawing's
+     * operators together take many times the room of its content.
+     */
+    fun each(bytes: ByteArray, visit: (Operation) -> Unit) = each(bytes, 0, bytes.size, visit)
+
+    private fun read(bytes: ByteArray, from: Int, n: Int): List<Operation> = ArrayList<Operation>().also { ops -> each(bytes, from, n) { ops += it } }
+
+    private fun each(bytes: ByteArray, from: Int, n: Int, visit: (Operation) -> Unit) {
         var args = ArrayList<Any?>()
         val stack = ArrayList<Open>()
         fun push(value: Any?) {
@@ -59,7 +78,7 @@ object ContentTokens {
                 }
                 c == '('.code -> i = literalString(bytes, i, n, ::push)
                 c == '<'.code && i + 1 < n && at(i + 1) == '<'.code -> {
-                    stack += Open(dict = true)
+                    if (stack.size < MAX_NESTING) stack += Open(dict = true)
                     i += 2
                 }
                 c == '<'.code -> {
@@ -69,9 +88,14 @@ object ContentTokens {
                     val out = ByteArray((end - i) / 2 + 1)
                     var size = 0
                     var high = -1
+                    // Only digits and the spaces every viewer skips between them.
+                    var plain = end < n
                     for (j in i + 1 until end) {
                         val digit = hexDigit(at(j))
-                        if (digit < 0) continue
+                        if (digit < 0) {
+                            if (!HEX_SPACE[at(j)]) plain = false
+                            continue
+                        }
                         if (high < 0) {
                             high = digit
                         } else {
@@ -79,8 +103,11 @@ object ContentTokens {
                             high = -1
                         }
                     }
-                    if (high >= 0) out[size++] = (high shl 4).toByte()
-                    push(Str(out.copyOf(size)))
+                    if (high >= 0) {
+                        out[size++] = (high shl 4).toByte()
+                        plain = false
+                    }
+                    push(Str(out.copyOf(size), i, minOf(end + 1, n), plain))
                     i = end + 1
                 }
                 c == '>'.code -> {
@@ -128,10 +155,10 @@ object ContentTokens {
                             stack.clear()
                             if (word == "BI") {
                                 val (dict, next) = inlineImage(bytes, i, n)
-                                ops += Operation("BI", listOfNotNull(dict))
+                                visit(Operation("BI", listOfNotNull(dict)))
                                 i = next
                             } else {
-                                ops += Operation(word, args)
+                                visit(Operation(word, args))
                             }
                             args = ArrayList()
                         }
@@ -139,7 +166,6 @@ object ContentTokens {
                 }
             }
         }
-        return ops
     }
 
     /**
@@ -204,6 +230,8 @@ object ContentTokens {
         val out = java.io.ByteArrayOutputStream()
         var depth = 1
         var i = start + 1
+        // Read as every viewer reads it (see Str.sure).
+        var plain = true
         while (i < n && depth > 0) {
             val b = bytes[i++].toInt() and 0xFF
             when (b) {
@@ -216,7 +244,11 @@ object ContentTokens {
                         0x74 -> out.write(9)
                         0x62 -> out.write(8)
                         0x66 -> out.write(12)
-                        0x28, 0x29, 0x5C -> out.write(e)
+                        0x28, 0x5C -> out.write(e)
+                        0x29 -> {
+                            if (endsEarlyInPdfBox(bytes, i, n)) plain = false
+                            out.write(e)
+                        }
                         in 0x30..0x37 -> {
                             var v = e - 0x30
                             var k = 0
@@ -224,10 +256,14 @@ object ContentTokens {
                                 v = v * 8 + ((bytes[i++].toInt() and 0xFF) - 0x30)
                                 k++
                             }
+                            if (v > 0xFF) plain = false
                             out.write(v and 0xFF)
                         }
-                        13 -> if (i < n && bytes[i].toInt() == 10) i++
-                        10 -> {}
+                        13, 10 -> {
+                            if (e == 13 && i < n && bytes[i].toInt() == 10) i++
+                            // The format skips one line's end after the backslash, PDFBox every one that follows.
+                            if (i < n && (bytes[i].toInt() == 10 || bytes[i].toInt() == 13)) plain = false
+                        }
                         else -> out.write(e)
                     }
                 }
@@ -237,13 +273,31 @@ object ContentTokens {
                 }
                 0x29 -> {
                     depth--
-                    if (depth > 0) out.write(b)
+                    if (depth > 0) {
+                        if (endsEarlyInPdfBox(bytes, i, n)) plain = false
+                        out.write(b)
+                    }
+                }
+                13 -> {
+                    plain = false
+                    out.write(b)
                 }
                 else -> out.write(b)
             }
         }
-        push(Str(out.toByteArray()))
+        push(Str(out.toByteArray(), start, i, plain && depth == 0))
         return i
+    }
+
+    /**
+     * Whether PDFBox ends a literal string at a ) that doesn't end it by its count of brackets, the
+     * byte after which is at [at]: it does where a line's end follows and then, within two bytes,
+     * a / or a > (taking the string for one never closed, as a broken file may have it).
+     */
+    private fun endsEarlyInPdfBox(bytes: ByteArray, at: Int, n: Int): Boolean {
+        if (at >= n || (bytes[at].toInt() != 10 && bytes[at].toInt() != 13)) return false
+        for (k in at + 1..minOf(at + 2, n - 1)) if (bytes[k].toInt() == '/'.code || bytes[k].toInt() == '>'.code) return true
+        return false
     }
 
     /**

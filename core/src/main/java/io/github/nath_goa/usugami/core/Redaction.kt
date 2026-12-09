@@ -14,9 +14,11 @@ import kotlin.math.sqrt
  * A box Redact PDF blacks out, on page [page] (zero-based) as it is shown: its crop box, turned by
  * its /Rotate. Its sides are fractions of that page: [left] and [right] from its left edge, [top]
  * and [bottom] from its top edge, as on a screen. The preview and the saved page both work from
- * these, so they match whatever size each is drawn at.
+ * these, so they match whatever size each is drawn at. [down] marks a box Find text put over a
+ * line that runs down the page as shown (writing in columns, or a page turned on its side): its
+ * line goes from the top edge to the bottom one (see [Redaction.acrossPage]).
  */
-data class RedactBox(val page: Int, val left: Float, val top: Float, val right: Float, val bottom: Float) {
+data class RedactBox(val page: Int, val left: Float, val top: Float, val right: Float, val bottom: Float, val down: Boolean = false) {
     val width: Float get() = right - left
     val height: Float get() = bottom - top
 }
@@ -63,12 +65,27 @@ object Redaction {
         val height = box.height.coerceIn(MIN_SIZE, 1f)
         val left = box.left.coerceIn(0f, 1f - width)
         val top = box.top.coerceIn(0f, 1f - height)
-        return RedactBox(box.page, left, top, left + width, top + height)
+        return RedactBox(box.page, left, top, left + width, top + height, box.down)
+    }
+
+    /**
+     * [box] along its whole line, as thick as it was: what is saved when boxes cover whole lines.
+     * That is from the left edge of its page to the right one, or for a box [RedactBox.down] a line
+     * that runs down the page, from the top edge to the bottom one. A box as long as the words it
+     * hides tells how long they were, and with the font's widths that can be enough to tell a short
+     * name; one along the whole line tells only which line they were on. A box of the smallest size
+     * stays as it is: Find text puts one at the corner of a comment, a link or a field that holds
+     * what it looked for, which hides no words, and along the line it would only black out others.
+     */
+    fun acrossPage(box: RedactBox): RedactBox = when {
+        box.width <= MIN_SIZE * 1.01f && box.height <= MIN_SIZE * 1.01f -> box
+        box.down -> box.copy(top = 0f, bottom = 1f)
+        else -> box.copy(left = 0f, right = 1f)
     }
 
     /** [box] moved by [dx] and [dy], the same size, stopping at the edges of the page. */
     fun moved(box: RedactBox, dx: Float, dy: Float): RedactBox =
-        clamp(RedactBox(box.page, box.left + dx, box.top + dy, box.right + dx, box.bottom + dy))
+        clamp(RedactBox(box.page, box.left + dx, box.top + dy, box.right + dx, box.bottom + dy, box.down))
 
     /** [box] made [dw] wider and [dh] taller around its centre, at least [MIN_SIZE], on the page. */
     fun resized(box: RedactBox, dw: Float, dh: Float): RedactBox {
@@ -76,7 +93,7 @@ object Redaction {
         val height = (box.height + dh).coerceIn(MIN_SIZE, 1f)
         val centerX = (box.left + box.right) / 2
         val centerY = (box.top + box.bottom) / 2
-        return clamp(RedactBox(box.page, centerX - width / 2, centerY - height / 2, centerX + width / 2, centerY + height / 2))
+        return clamp(RedactBox(box.page, centerX - width / 2, centerY - height / 2, centerX + width / 2, centerY + height / 2, box.down))
     }
 
     /** [box] with its bottom-right corner dragged to ([right], [bottom]); its top-left corner stays. */
@@ -148,10 +165,13 @@ object Redaction {
     fun same(a: RedactBox, b: RedactBox): Boolean = a.page == b.page &&
         abs(a.left - b.left) < 1e-4f && abs(a.top - b.top) < 1e-4f && abs(a.right - b.right) < 1e-4f && abs(a.bottom - b.bottom) < 1e-4f
 
-    /** [boxes] as numbers, five for each, as the screen's saved state keeps them. */
+    /**
+     * [boxes] as numbers, five for each, as the screen's saved state keeps them. The page of a box
+     * [RedactBox.down] is kept as -1 - page: boxes saved before that mark existed read the same.
+     */
     fun pack(boxes: List<RedactBox>): FloatArray = FloatArray(boxes.size * 5).also { values ->
         boxes.forEachIndexed { i, box ->
-            values[5 * i] = box.page.toFloat()
+            values[5 * i] = if (box.down) -1f - box.page else box.page.toFloat()
             values[5 * i + 1] = box.left
             values[5 * i + 2] = box.top
             values[5 * i + 3] = box.right
@@ -161,7 +181,23 @@ object Redaction {
 
     /** The boxes [pack] made [values] from. */
     fun unpack(values: FloatArray): List<RedactBox> = (0 until values.size / 5).map { i ->
-        RedactBox(values[5 * i].roundToInt(), values[5 * i + 1], values[5 * i + 2], values[5 * i + 3], values[5 * i + 4])
+        val page = values[5 * i].roundToInt()
+        RedactBox(if (page < 0) -1 - page else page, values[5 * i + 1], values[5 * i + 2], values[5 * i + 3], values[5 * i + 4], down = page < 0)
+    }
+
+    /**
+     * Whether the file name [name] holds [term], a text Find text looked for: all of it, however
+     * its words are joined there (John_Smith, john-smith, JohnSmith), or one of its words of three
+     * letters or more (Smith_J_report for "John Smith"). The redacted PDF is then not named after
+     * the file it was made from. A short word may be found inside another: the worse that does is
+     * a plainer name than needed.
+     */
+    fun nameHolds(name: String, term: String): Boolean {
+        fun words(text: String) = PageText.normalize(text).lowercase().map { if (it.isLetterOrDigit()) it else ' ' }.joinToString("").split(' ').filter { it.isNotEmpty() }
+        val wanted = words(term)
+        if (wanted.isEmpty()) return false
+        val held = words(name).joinToString("")
+        return wanted.joinToString("") in held || wanted.any { it.length >= 3 && it in held }
     }
 
     /**
@@ -232,7 +268,7 @@ object Redaction {
             val bottom = line.maxOf { it.bottom }
             val thickness = if (line[0].across) bottom - top else right - left
             val pad = max(0.5f, TEXT_MARGIN * thickness)
-            clamp(between(page, (left - pad) / shownWidth, (top - pad) / shownHeight, (right + pad) / shownWidth, (bottom + pad) / shownHeight))
+            clamp(between(page, (left - pad) / shownWidth, (top - pad) / shownHeight, (right + pad) / shownWidth, (bottom + pad) / shownHeight).copy(down = !line[0].across))
         }
     }
 
@@ -295,7 +331,7 @@ object Redaction {
  * match may cross a line break between two of its letters, not a space. Full-width and half-width
  * forms are the ordinary letters (see [fold]).
  */
-class PageText private constructor(val text: String, private val owners: IntArray, private val inWord: BooleanArray) {
+class PageText private constructor(val text: String, private val owners: IntArray, private val inWord: BooleanArray, private val lines: BooleanArray) {
     class Builder {
         private val text = StringBuilder()
         private var owners = IntArray(256)
@@ -388,7 +424,9 @@ class PageText private constructor(val text: String, private val owners: IntArra
                     else -> false
                 }
             }
-            return PageText(text.toString(), owners, inWord)
+            // A line break with no space before it and no hyphen: a long address or number may run on past it (see [find]).
+            val lines = BooleanArray(length) { k -> text[k] == ' ' && kinds[k] == LINE }
+            return PageText(text.toString(), owners, inWord, lines)
         }
 
         private companion object {
@@ -401,14 +439,29 @@ class PageText private constructor(val text: String, private val owners: IntArra
         }
     }
 
-    /** For each place [query] is found, in order, the glyphs it covers, in reading order. */
+    /**
+     * For each place [query] is found, in order, the glyphs it covers, in reading order.
+     *
+     * A word of [query] that isn't made of letters alone (it has a digit, or one of @ . _ / : = &
+     * ? # % + ~: an email address, a web address, an account number) may run on over a line break
+     * without a hyphen: a table cell too narrow for one breaks it at any character. A plain word
+     * doesn't: "dential end" is two words.
+     */
     fun find(query: String): List<List<Int>> {
         val wanted = normalize(query)
         if (wanted.isEmpty()) return emptyList()
+        // For each letter of the query, whether its word may run on over a line break.
+        val runsOn = BooleanArray(wanted.length)
+        var from = 0
+        while (from < wanted.length) {
+            val to = wanted.indexOf(' ', from).let { if (it < 0) wanted.length else it }
+            if ((from until to).any { wanted[it].isDigit() || wanted[it] in RUNS_ON }) for (k in from until to) runsOn[k] = true
+            from = to + 1
+        }
         val found = ArrayList<List<Int>>()
         var i = 0
         while (i < text.length) {
-            var end = matchAt(i, wanted)
+            var end = matchAt(i, wanted, runsOn)
             if (end < 0) {
                 i++
                 continue
@@ -419,7 +472,7 @@ class PageText private constructor(val text: String, private val owners: IntArra
             var crossed = end - i > wanted.length
             var start = i + 1
             while (crossed && start < end) {
-                val next = matchAt(start, wanted)
+                val next = matchAt(start, wanted, runsOn)
                 if (next > end) {
                     end = next
                     crossed = next - start > wanted.length
@@ -439,12 +492,12 @@ class PageText private constructor(val text: String, private val owners: IntArra
      * gap between two lone letters, a line break after a hyphen and that hyphen, a break beside a
      * Chinese or Japanese character and a line break between two Korean letters (see
      * [Builder.gap], [Builder.lineBreak] and [Builder.build]) may come between two of its letters
-     * where it has none of them.
+     * where it has none of them; so may a line break inside a word of it that [runsOn] says may run on.
      */
-    private fun matchAt(start: Int, wanted: String): Int {
+    private fun matchAt(start: Int, wanted: String, runsOn: BooleanArray): Int {
         var k = start
         for ((j, c) in wanted.withIndex()) {
-            if (j > 0) while (k < text.length && inWord[k] && !text[k].equals(c, ignoreCase = true)) k++
+            if (j > 0) while (k < text.length && (inWord[k] || lines[k] && runsOn[j] && runsOn[j - 1]) && !text[k].equals(c, ignoreCase = true)) k++
             if (k == text.length || !text[k].equals(c, ignoreCase = true)) return -1
             k++
         }
@@ -459,7 +512,10 @@ class PageText private constructor(val text: String, private val owners: IntArra
          * plain ones a phone's keyboard types (Word turns D'Souza into D’Souza, and O´Neill is often
          * written with an acute accent), letters with a stroke the plain letter (Walesa finds
          * Wałęsa, Soren finds Søren), and ß, œ and æ the two letters they are often typed as
-         * (Strasse finds Straße, soeur finds sœur).
+         * (Strasse finds Straße, soeur finds sœur). Arabic and Hebrew are compared without their
+         * vowel marks and points, and Arabic without the stroke that lengthens a word to fill its
+         * line (tatweel): a name is typed plainly, and alef finds alef with a hamza or a madda,
+         * which are marks once the letter is split up.
          */
         fun fold(text: String): String {
             // An acute accent on its own would split into a space and the accent that goes on a letter.
@@ -469,6 +525,7 @@ class PageText private constructor(val text: String, private val owners: IntArra
                 val stroked = STROKED.indexOf(c)
                 when {
                     c in '̀'..'ͯ' -> Unit
+                    c == TATWEEL || semiticMark(c) -> Unit
                     c.isWhitespace() -> out.append(' ')
                     Character.getType(c) == Character.FORMAT.toInt() || Character.isISOControl(c) -> Unit
                     // One character for one, so each still knows its glyph.
@@ -485,6 +542,16 @@ class PageText private constructor(val text: String, private val owners: IntArra
             }
             return out.toString()
         }
+
+        private const val TATWEEL = '\u0640'
+
+        /** What a word that isn't letters alone has besides digits (see [find]). */
+        private const val RUNS_ON = "@._/:=&?#%+~"
+
+        /** Whether [c] is a Hebrew point or accent, or an Arabic vowel mark, hamza or madda above or below, or Quranic mark. */
+        private fun semiticMark(c: Char): Boolean =
+            (c in '\u0591'..'\u05C7' || c in '\u0610'..'\u061A' || c in '\u064B'..'\u065F' || c == '\u0670' || c in '\u06D6'..'\u06ED') &&
+                Character.getType(c) == Character.NON_SPACING_MARK.toInt()
 
         /** ‘ ’ ‚ ‛, the modifier letters apostrophe, prime and turned comma, the prime and the grave accent. */
         private const val APOSTROPHES = "‘’‚‛ʼʹʻ′`"

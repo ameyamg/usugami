@@ -13,6 +13,7 @@ class RedactionTest {
         assertEquals("top", expected.top, actual.top, 1e-5f)
         assertEquals("right", expected.right, actual.right, 1e-5f)
         assertEquals("bottom", expected.bottom, actual.bottom, 1e-5f)
+        assertEquals("down", expected.down, actual.down)
     }
 
     @Test fun shownPointsGoBackToWhereTheyCameFrom() {
@@ -34,6 +35,19 @@ class RedactionTest {
     @Test fun boxesDrawnEitherWayAreCutToThePage() {
         assertBox(RedactBox(2, 0.1f, 0.2f, 0.5f, 0.6f), Redaction.between(2, 0.5f, 0.6f, 0.1f, 0.2f))
         assertBox(RedactBox(0, 0f, 0f, 1f, 0.3f), Redaction.between(0, -0.2f, 0.3f, 1.4f, -1f))
+    }
+
+    @Test fun aBoxAcrossThePageKeepsItsHeightAndPage() {
+        assertBox(RedactBox(3, 0f, 0.2f, 1f, 0.25f), Redaction.acrossPage(RedactBox(3, 0.4f, 0.2f, 0.55f, 0.25f)))
+        // One already across the page stays as it is.
+        assertBox(RedactBox(0, 0f, 0f, 1f, 1f), Redaction.acrossPage(RedactBox(0, 0f, 0f, 1f, 1f)))
+        // One on a line that runs down the page goes from its top to its bottom, as wide as it was.
+        assertBox(RedactBox(1, 0.4f, 0f, 0.45f, 1f, down = true), Redaction.acrossPage(RedactBox(1, 0.4f, 0.3f, 0.45f, 0.5f, down = true)))
+        // The smallest box, Find text's mark at a comment's corner, hides no words and stays as it is.
+        val mark = Redaction.clamp(RedactBox(2, 0.3f, 0.4f, 0.3f, 0.4f))
+        assertBox(mark, Redaction.acrossPage(mark))
+        // Moved or sized, a box keeps the way its line runs.
+        assertTrue(Redaction.resized(Redaction.moved(RedactBox(1, 0.4f, 0.3f, 0.45f, 0.5f, down = true), 0.1f, 0f), 0f, 0.1f).down)
     }
 
     @Test fun movingStopsAtTheEdgesAndKeepsTheSize() {
@@ -123,7 +137,7 @@ class RedactionTest {
     }
 
     @Test fun boxesSurviveBeingPackedIntoNumbers() {
-        val boxes = listOf(RedactBox(0, 0.1f, 0.2f, 0.3f, 0.4f), RedactBox(41, 0f, 0.5f, 1f, 0.75f))
+        val boxes = listOf(RedactBox(0, 0.1f, 0.2f, 0.3f, 0.4f), RedactBox(41, 0f, 0.5f, 1f, 0.75f), RedactBox(0, 0.5f, 0.1f, 0.55f, 0.4f, down = true))
         assertEquals(boxes, Redaction.unpack(Redaction.pack(boxes)))
         assertEquals(emptyList<RedactBox>(), Redaction.unpack(FloatArray(0)))
         assertTrue(Redaction.same(boxes[0], boxes[0].copy(left = 0.10001f)))
@@ -216,6 +230,53 @@ class RedactionTest {
         // A match across the break doesn't take the first letters of a whole one on the next line.
         assertEquals(listOf((44..49).toList()), text.find("bob"))
         assertEquals(listOf((50..57).toList()), text.find("5555"))
+    }
+
+    @Test fun anAddressOrNumberIsFoundAcrossALineBreakWithoutAHyphen() {
+        // A table cell too narrow for an email address, a web address or an account number breaks it at any character.
+        val text = PageText.Builder().apply {
+            var next = 0
+            fun word(text: String) = text.forEach { glyph(next++, it.toString()) }
+            word("jane.smith@exam")
+            lineBreak()
+            word("ple.com")
+            space()
+            word("DE8937")
+            lineBreak()
+            word("0400")
+            lineBreak()
+            word("4405")
+            space()
+            word("confi")
+            lineBreak()
+            word("dential")
+            space()
+            word("room")
+            lineBreak()
+            word("12b")
+        }.build()
+        assertEquals("jane.smith@exam ple.com DE8937 0400 4405 confi dential room 12b", text.text)
+        assertEquals(listOf((0..21).toList()), text.find("jane.smith@example.com"))
+        assertEquals(listOf((22..35).toList()), text.find("DE8937 0400 4405"))
+        assertEquals("Across both breaks", listOf((22..35).toList()), text.find("DE893704004405"))
+        assertEquals("And a part of it", 1, text.find("37040").size)
+        // A plain word doesn't run on: two words stay two.
+        assertTrue(text.find("confidential").isEmpty())
+        assertTrue(text.find("room12b").isEmpty().not())
+        assertTrue("A plain word before a number is still a word of its own", text.find("dentialroom").isEmpty())
+        assertEquals(1, text.find("room 12b").size)
+    }
+
+    @Test fun arabicAndHebrewAreFoundWithoutTheirMarks() {
+        // أحمد with a hamza and vowel marks, and lengthened with a tatweel: found typed plainly, and the other way round.
+        val marked = pageText("أَحْمَـــد", "שָׁלוֹם")
+        assertEquals(1, marked.find("احمد").size)
+        assertEquals(1, marked.find("أحمد").size)
+        assertEquals(1, marked.find("שלום").size)
+        val plain = pageText("احمد", "שלום")
+        assertEquals(1, plain.find("أَحْمَد").size)
+        assertEquals(1, plain.find("שָׁלוֹם").size)
+        assertEquals("אבג", PageText.fold("אָבֵּג"))
     }
 
     @Test fun matchesDoNotOverlap() {
@@ -347,7 +408,7 @@ class RedactionTest {
         val boxes = Redaction.boxesFor(0, glyphs, 600f, 800f)
         assertEquals(1, boxes.size)
         val pad = Redaction.TEXT_MARGIN * 12f
-        assertBox(RedactBox(0, (300f - pad) / 600f, (200f - pad) / 800f, (312f + pad) / 600f, (240f + pad) / 800f), boxes[0])
+        assertBox(RedactBox(0, (300f - pad) / 600f, (200f - pad) / 800f, (312f + pad) / 600f, (240f + pad) / 800f, down = true), boxes[0])
     }
 
     @Test fun aLineAtASlantGetsABoxForEachFewOfItsGlyphs() {
@@ -392,5 +453,17 @@ class RedactionTest {
         assertEquals("3", Redaction.pageList(listOf(2)))
         assertEquals("2, 5-7", Redaction.pageList(listOf(1, 4, 5, 6)))
         assertEquals("1, 3, 5, 7, 9, 11, 13, 15…", Redaction.pageList((0 until 20 step 2).toList(), most = 8))
+    }
+
+    @Test fun aFileNameThatHoldsWhatWasSearchedForIsKnown() {
+        assertTrue(Redaction.nameHolds("Smith_Jane_discharge_summary.pdf", "Smith"))
+        assertTrue(Redaction.nameHolds("john-smith statement.pdf", "John Smith"))
+        assertTrue(Redaction.nameHolds("JohnSmith.pdf", "john smith"))
+        assertTrue("One word of the name is enough", Redaction.nameHolds("Smith_J_report.pdf", "John Smith"))
+        assertTrue(Redaction.nameHolds("ssn_123456789.pdf", "123-45-6789"))
+        assertTrue(Redaction.nameHolds("山田太郎_契約書.pdf", "山田太郎"))
+        assertFalse(Redaction.nameHolds("Annual report 2024.pdf", "John Smith"))
+        assertFalse("A word of two letters by itself isn't looked for", Redaction.nameHolds("Notes.pdf", "No 5"))
+        assertFalse(Redaction.nameHolds("Report.pdf", "  "))
     }
 }

@@ -8,9 +8,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import io.github.nath_goa.usugami.MainActivity
@@ -244,16 +247,29 @@ class PdfSaver(private val context: Context) {
 
     fun viewIntent(file: File): Intent = viewIntent(contentUri(file), typeOf(file))
 
-    /** Opens the file at [uri], of [type], in an app the user picks. */
-    fun viewIntent(uri: Uri, type: String): Intent = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(uri, type)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    /**
+     * Opens the file at [uri], of [type], in an app the user picks. An e-book or a Word document only
+     * among the other apps, as [viewElsewhereIntent] does: Usugami opens those too, and would make
+     * one just made of a PDF into a PDF again, or open it without asking once it is the phone's app
+     * for them.
+     */
+    fun viewIntent(uri: Uri, type: String): Intent = when (OutputType.ofMime(type)) {
+        OutputType.EPUB, OutputType.DOCX -> elsewhere(view(uri, type))
+        else -> view(uri, type)
+    }
 
     /**
      * Opens [file] in an app the user picks among the others: never Usugami itself, which opens PDFs
      * too (and may be the phone's PDF app). With no other app, Android's chooser says so itself.
      */
-    fun viewElsewhereIntent(file: File): Intent = Intent.createChooser(viewIntent(file), null)
+    fun viewElsewhereIntent(file: File): Intent = elsewhere(view(contentUri(file), typeOf(file)))
+
+    private fun view(uri: Uri, type: String): Intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, type)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+    /** Android's chooser for [view], without Usugami among the apps it offers. */
+    private fun elsewhere(view: Intent): Intent = Intent.createChooser(view, null)
         .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
 
     private fun contentUri(file: File): Uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
@@ -271,17 +287,37 @@ class PdfSaver(private val context: Context) {
 
     /**
      * "wt" truncates, so overwriting a bigger file can't leave its tail behind ("w" doesn't truncate
-     * with some providers). A few providers reject "wt"; they get "w".
+     * with some providers). A few providers reject "wt"; they get "w" and are cut short here where they can be (see [openCutShort]).
      */
     private fun openForWriting(target: Uri): OutputStream {
         val out = try {
             resolver.openOutputStream(target, "wt")
         } catch (_: FileNotFoundException) {
-            resolver.openOutputStream(target, "w")
+            openCutShort(target)
         } catch (_: IllegalArgumentException) {
-            resolver.openOutputStream(target, "w")
+            openCutShort(target)
         }
         return out ?: throw IOException("Could not open $target")
+    }
+
+    /**
+     * [target] opened with "w", for a provider that rejects "wt", and cut to nothing here where it
+     * is a file that can be: saving over a longer file (the PDF before it was redacted, say) would
+     * otherwise leave that file's end after the new one, to be read by whoever looks past the PDF's
+     * end. What can't be cut (a pipe) holds nothing of an old file.
+     */
+    private fun openCutShort(target: Uri): OutputStream? {
+        val descriptor = try {
+            resolver.openFileDescriptor(target, "w")
+        } catch (_: Exception) {
+            null
+        } ?: return resolver.openOutputStream(target, "w")
+        try {
+            Os.ftruncate(descriptor.fileDescriptor, 0)
+        } catch (_: ErrnoException) {
+            // Not a file that can be cut.
+        }
+        return ParcelFileDescriptor.AutoCloseOutputStream(descriptor)
     }
 
     /** The finished PDFs live in the cache, which the system may clear while Usugami is in the background. */

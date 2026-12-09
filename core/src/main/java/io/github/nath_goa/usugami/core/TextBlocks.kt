@@ -9,6 +9,11 @@ import kotlin.math.min
  * recognition: its [text] in reading order; its box in points from the page's top-left corner, y
  * down ([left], [top], [right], [bottom]); its font [size] in points; whether it is [bold]; and
  * whether it is written right to left ([rtl]: mostly Hebrew, Arabic, Syriac or Thaana letters).
+ *
+ * As PDF to EPUB and PDF to Word read it, a line read from the PDF's text also has its [runs]: its
+ * text in pieces of one style each (bold, italic, a note's number raised), which together are
+ * [text]; and the [family] of typeface most of its letters are set in. Empty [runs] (text recognition
+ * knows no styles, Translate PDF needs none) stand for one run of [text], bold as the line is.
  */
 data class SourceLine(
     val text: String,
@@ -19,7 +24,16 @@ data class SourceLine(
     val size: Float,
     val bold: Boolean = false,
     val rtl: Boolean = false,
+    val runs: List<FlowRun> = emptyList(),
+    val family: FlowFamily = FlowFamily.SERIF,
 )
+
+/**
+ * A gap running down a page between two columns of its running text, from [from] to [to] across
+ * (points from the page's left edge): [before] are the lines of running text on its left, [after]
+ * those on its right (see [TextBlocks.gutters]). Compared by identity.
+ */
+internal class Gutter(val from: Float, val to: Float, val before: Set<SourceLine>, val after: Set<SourceLine>)
 
 /** How a block's lines line up, in the direction it is written: [START] is the left of left-to-right text and the right of right-to-left text. */
 enum class BlockAlign { START, CENTER, END }
@@ -29,7 +43,10 @@ enum class BlockAlign { START, CENTER, END }
  * the [text] to translate, which joins them (see [TextBlocks.group]); its box, the union of its
  * lines' ([left], [top], [right], [bottom]: points on the page as shown, y down); its [size] (the
  * median of its lines'), whether it is [bold] and written right to left ([rtl]), and how its lines
- * line up ([align]).
+ * line up ([align]). [row] is the row of the page its first line is in, counted from 0 at the top
+ * (lines whose tops are within half a font size are one row, see [TextBlocks.group]): blocks that
+ * follow each other with the same row start side by side, as a table's cells and a list's bullet
+ * and its item do.
  */
 data class SourceBlock(
     val lines: List<SourceLine>,
@@ -42,6 +59,7 @@ data class SourceBlock(
     val bold: Boolean,
     val rtl: Boolean,
     val align: BlockAlign,
+    val row: Int = 0,
 )
 
 /**
@@ -63,7 +81,8 @@ data class SourceBlock(
  *   one font size of it: a line indented (or outdented) from that margin starts the next paragraph,
  *   also where the paragraph before it ends with a full line;
  * - when the last line is narrower than running text (15 font sizes), the line doesn't start with a
- *   capital letter or a digit: such lines are an address's or labels', each an entry of its own. Not
+ *   capital letter or a digit, nor are both numbers alone (a column's amounts, "-38.12" under
+ *   "1,512.62"): such lines are an address's or labels', each an entry of its own. Not
  *   so when the last line is full, as running text in a narrow column is: it doesn't end a sentence,
  *   which ends in the lines of its column below it, and it reaches the end its column's lines share
  *   (the furthest of its neighbours', the lines of its size starting where it starts that run on
@@ -78,7 +97,7 @@ data class SourceBlock(
  *
  * A line that starts with a bullet or a number ("•", "-", "–", "*", "1.", "1)", "(1)", "a)", "iv.")
  * always starts a new block, as does the line beside a bullet or a number standing alone (a clause's
- * "3.1" too), or just after a note's number set smaller than it (a footnote's), and a table's row: a
+ * "3.1" too, and a capital letter's "A." or "I."), or just after a note's number set smaller than it (a footnote's), and a table's row: a
  * line with a number alone after it in its row, as large as it (an amount, a quantity), which also
  * says nothing of the page's line spacing. An e-mail or web address on a line of its own is a block of its own, which
  * nothing continues: it isn't translated with the lines around it (unless the line above ends
@@ -148,6 +167,12 @@ object TextBlocks {
     /** A line at least this wide (in font sizes) is running text, whose line step tells the page's line spacing. */
     internal const val LONG_LINE_EM = 15f
 
+    /** A gutter between columns has at least this many lines of running text on each side… */
+    internal const val GUTTER_LINES = 3
+
+    /** …and is at least this many of their font sizes wide. */
+    internal const val MIN_GUTTER_EM = 0.5f
+
     /** A line ending this close (in font sizes) to the end its column's lines share, before it or past it, is full. */
     internal const val FULL_LINE_EM = 1.5f
 
@@ -194,8 +219,12 @@ object TextBlocks {
         "|[a-z]\\)|[a-h]\\.|\\([a-zA-Z]\\)|[A-Z]\\)|$ROMAN[.)]|\\((?:$ROMAN|$CAPITAL_ROMAN)\\)|(?=[IVX]{2})$CAPITAL_ROMAN[.)])"
     private val MARKER = Regex("^$MARKER_PATTERN(?:\\s|$)")
 
-    /** A marker alone on its line, or a clause's number ("3.1", "4.2.1"), which only a line of its own tells from a number starting a sentence. */
-    private val MARKER_ONLY = Regex("^(?:$MARKER_PATTERN|\\d{1,3}(?:\\.\\d{1,3})+\\.?)$")
+    /**
+     * A marker alone on its line, or a clause's number ("3.1", "4.2.1") or a capital letter with a
+     * full stop ("A.", "I."), which only a line of its own tells from a number starting a sentence or
+     * an initial.
+     */
+    private val MARKER_ONLY = Regex("^(?:$MARKER_PATTERN|[A-Z]\\.|\\d{1,3}(?:\\.\\d{1,3})+\\.?)$")
 
     /**
      * Leader dots (". . . .", "....", "····", "・・・・", "………") or a blank to fill in ("____"). Up to
@@ -218,6 +247,9 @@ object TextBlocks {
     /** What ends a sentence, before any closing quote or bracket. */
     private const val SENTENCE_ENDS = ".!?:…。！？؟।"
     private const val CLOSING = ")]}\"'»”’"
+
+    /** A sentence ending inside a line: a full stop, a question or exclamation mark, before any closing quote or bracket and a space. */
+    private val SENTENCE_INSIDE = Regex("[.!?…؟।][)\\]}\"'»”’]*\\s")
 
     /** A note's number or sign, as a footnote starts with… */
     private val NOTE_MARK = Regex("\\d{1,3}|[*†‡§]{1,3}")
@@ -248,26 +280,35 @@ object TextBlocks {
      * label over the next), else [BlockAlign.START]; a single line with leader dots (a contents
      * entry) is always [BlockAlign.START]. Never throws for any numbers, NaN among them.
      */
-    fun group(lines: List<SourceLine>, pageWidth: Float, pageHeight: Float): List<SourceBlock> {
+    fun group(lines: List<SourceLine>, pageWidth: Float, pageHeight: Float): List<SourceBlock> = group(lines, pageWidth, pageHeight, emptyList())
+
+    /**
+     * As [group], with the [gutters] between the page's columns of running text (see [TextBlocks.gutters]):
+     * a bullet, a number or a table's amount across one from a line belongs to another column, so
+     * it doesn't start a block of the line (the number of an equation at a column's end, a table's
+     * figure beside the next column's text).
+     */
+    internal fun group(lines: List<SourceLine>, pageWidth: Float, pageHeight: Float, gutters: List<Gutter>): List<SourceBlock> {
         val usable = lines.mapNotNull { usable(it, pageWidth, pageHeight) }
         if (usable.isEmpty()) return emptyList()
         val rows = rows(usable)
-        val tableRows = tableRows(rows)
+        val tableRows = tableRows(rows, gutters)
         val spacing = spacing(usable, tableRows)
         val columns = Columns(usable, spacing)
         val blocks = ArrayList<Block>()
-        for (row in rows) {
+        for ((rowIndex, row) in rows.withIndex()) {
             var afterMarker = false
             var previous: Line? = null
             for (line in row) {
-                val target = if (afterMarker || line in tableRows || previous != null && notesBeside(previous, line) || MARKER.containsMatchIn(line.text)) {
+                val marked = afterMarker && !(previous != null && apart(gutters, listOf(previous.source), listOf(line.source)))
+                val target = if (marked || line in tableRows || previous != null && notesBeside(previous, line) || MARKER.containsMatchIn(line.text)) {
                     null
                 } else {
                     blocks.filter { it.open && continues(it, line, spacing, columns, pageWidth) }.minWithOrNull(
                         compareBy<Block>({ line.bottom - it.last.bottom }, { abs(line.start(it.rtl) - it.last.start(it.rtl)) }),
                     )
                 }
-                val block = target?.also { it.add(line) } ?: Block(line).also { blocks += it }
+                val block = target?.also { it.add(line) } ?: Block(line, rowIndex).also { blocks += it }
                 // A block doesn't go on past a line under it.
                 for (other in blocks) if (other !== block && other.open && under(line, other)) other.open = false
                 afterMarker = MARKER_ONLY.matches(line.text)
@@ -293,19 +334,82 @@ object TextBlocks {
      * percentage) after it in its row, as large as it. A table's next row lies further below than a
      * paragraph's next line, but a page of little running text would take that step for its spacing.
      */
-    private fun tableRows(rows: List<List<Line>>): Set<Line> {
+    private fun tableRows(rows: List<List<Line>>, gutters: List<Gutter>): Set<Line> {
         val found = HashSet<Line>()
         for (row in rows) {
             for (line in row) {
                 if (numbersOnly(line.text)) continue
                 val amountAfter = row.any { other ->
                     other !== line && numbersOnly(other.text) && sameSize(other.size, line.size) &&
-                        (if (line.rtl) other.right <= line.left else other.left >= line.right)
+                        (if (line.rtl) other.right <= line.left else other.left >= line.right) &&
+                        !apart(gutters, listOf(line.source), listOf(other.source))
                 }
                 if (amountAfter) found += line
             }
         }
         return found
+    }
+
+    /**
+     * The gaps between the columns of running text of a page's [lines]: where at least
+     * [GUTTER_LINES] lines of running text ([LONG_LINE_EM] font sizes wide or more) start within a
+     * font size of each other, and as many lie wholly before them (by [MIN_GUTTER_EM] of their size
+     * or more) beside them, the gap from the furthest of these to that start; and the same mirrored,
+     * for columns whose lines share their ends (right-to-left text). A table's columns, a list's
+     * bullets and lines around a picture make none: they aren't lines of running text side by side.
+     */
+    internal fun gutters(lines: List<SourceLine>): List<Gutter> {
+        class Box(val line: SourceLine, val left: Float, val right: Float, val top: Float, val bottom: Float, val size: Float)
+        val prose = lines.mapNotNull { line ->
+            if (!(line.left.isFinite() && line.right.isFinite() && line.top.isFinite() && line.bottom.isFinite() && line.size.isFinite() && line.size > 0f)) return@mapNotNull null
+            val left = min(line.left, line.right)
+            val right = max(line.left, line.right)
+            if (right - left < LONG_LINE_EM * line.size) null else Box(line, left, right, min(line.top, line.bottom), max(line.top, line.bottom), line.size)
+        }
+        if (prose.size < 2 * GUTTER_LINES) return emptyList()
+        fun identity(boxes: List<Box>): Set<SourceLine> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<SourceLine, Boolean>()).apply { boxes.forEach { add(it.line) } }
+        val found = ArrayList<Gutter>()
+        for (mirrored in booleanArrayOf(false, true)) {
+            fun start(box: Box): Float = if (mirrored) -box.right else box.left
+            fun end(box: Box): Float = if (mirrored) -box.left else box.right
+            val byStart = prose.sortedBy { start(it) }
+            var i = 0
+            while (i < byStart.size) {
+                val first = start(byStart[i])
+                val em = byStart[i].size
+                var next = i + 1
+                while (next < byStart.size && start(byStart[next]) - first <= em) next++
+                val column = byStart.subList(i, next)
+                i = next
+                if (column.size < GUTTER_LINES) continue
+                val top = column.minOf { it.top }
+                val bottom = column.maxOf { it.bottom }
+                val before = prose.filter { end(it) <= first - MIN_GUTTER_EM * it.size && it.bottom > top && it.top < bottom }
+                if (before.size < GUTTER_LINES) continue
+                val reach = before.maxOf { end(it) }
+                found += if (mirrored) Gutter(-first, -reach, identity(column), identity(before)) else Gutter(reach, first, identity(before), identity(column))
+            }
+        }
+        return found
+    }
+
+    /**
+     * Whether one of [gutters] lies between [a] and [b], lines (a block's) side by side in a row:
+     * one ends before it and the other starts after it (within half a font size), and one of them
+     * is a line of the running text beside it. Not a table's cell beside the next, nor a bullet beside its item.
+     */
+    internal fun apart(gutters: List<Gutter>, a: List<SourceLine>, b: List<SourceLine>): Boolean {
+        if (gutters.isEmpty() || a.isEmpty() || b.isEmpty()) return false
+        val size = (a + b).maxOf { if (it.size.isFinite() && it.size > 0f) it.size else 1f }
+        val slack = 0.5f * size
+        val aLeft = a.minOf { min(it.left, it.right) }
+        val aRight = a.maxOf { max(it.left, it.right) }
+        val bLeft = b.minOf { min(it.left, it.right) }
+        val bRight = b.maxOf { max(it.left, it.right) }
+        return gutters.any { gutter ->
+            aRight <= gutter.from + slack && bLeft >= gutter.to - slack && (a.any { it in gutter.before } || b.any { it in gutter.after }) ||
+                bRight <= gutter.from + slack && aLeft >= gutter.to - slack && (b.any { it in gutter.before } || a.any { it in gutter.after })
+        }
     }
 
     /** Whether [text] is a number alone: a digit, and no letter ("2", "85,00 €", "21 %", "£4.90"). */
@@ -341,8 +445,8 @@ object TextBlocks {
         return Line(line, text, left, top, right, bottom, size)
     }
 
-    /** A block being grouped. */
-    private class Block(first: Line) {
+    /** A block being grouped, from its first line, in [row] of the page. */
+    private class Block(first: Line, val row: Int) {
         val lines = arrayListOf(first)
         var open = true
         val bold = first.bold
@@ -424,31 +528,43 @@ object TextBlocks {
         val sorted = lines.sortedWith(
             compareBy<Line>({ it.top }, { it.left }, { it.bottom }, { it.right }, { it.size }, { it.text }, { it.bold }, { it.rtl }),
         )
+        val letters = lines.sumOf { line -> line.text.count(Char::isLetter) }
+        val pageRtl = lines.sumOf { line -> if (line.rtl) line.text.count(Char::isLetter) else 0 } * 2 > letters
         val rows = ArrayList<List<Line>>()
         var row = ArrayList<Line>()
         for (line in sorted) {
             val first = row.firstOrNull()
             if (first != null && line.top - first.top > ROW_EM * max(first.size, line.size)) {
-                rows += across(row)
+                rows += across(row, pageRtl)
                 row = ArrayList()
             }
             row += line
         }
-        rows += across(row)
+        rows += across(row, pageRtl)
         return rows
     }
 
-    /** A row's lines in reading order: left to right, or right to left when most of them are right-to-left text. */
-    private fun across(row: List<Line>): List<Line> =
-        if (row.count { it.rtl } * 2 > row.size) row.sortedByDescending { it.right } else row.sortedBy { it.left }
+    /**
+     * A row's lines in reading order: left to right, or right to left when most of those with letters
+     * are right-to-left text. Numbers alone go either way, so a row of a Hebrew or Arabic table with
+     * amounts is read from the right as its header is; a row of numbers alone goes the way most of
+     * the page's letters do ([pageRtl]).
+     */
+    private fun across(row: List<Line>, pageRtl: Boolean): List<Line> {
+        val worded = row.filter { line -> line.text.any(Char::isLetter) }
+        val rtl = if (worded.isEmpty()) pageRtl else worded.count { it.rtl } * 2 > worded.size
+        return if (rtl) row.sortedByDescending { it.right } else row.sortedBy { it.left }
+    }
 
     /**
      * A line's column: its neighbours, the lines of its size starting where it starts (within
      * [SAME_EDGE_EM] font sizes) above and below it, each the next line down of the one above it, as
      * a paragraph's are (see [Spacing]). [edge] is the furthest their ends reach; [sentenceBelow]
-     * whether one of those below it ends a sentence.
+     * whether one of those below it ends a sentence; [prose] whether one of them, above or below, ends
+     * one at its end or inside it (a full stop, a question or exclamation mark before a space), as
+     * running text does and a table's entries don't.
      */
-    private class Column(val edge: Float, val sentenceBelow: Boolean)
+    private class Column(val edge: Float, val sentenceBelow: Boolean, val prose: Boolean)
 
     /** The columns of a page's [lines] (see [Column]), each line's found once, when it is asked for, in the direction it is asked in. */
     private class Columns(private val lines: List<Line>, private val spacing: Spacing) {
@@ -465,6 +581,7 @@ object TextBlocks {
             val at = column.indexOfFirst { it === line }
             var edge: Float? = null
             var sentenceBelow = false
+            var prose = false
             for (direction in listOf(-1, 1)) {
                 var last = line
                 var i = at + direction
@@ -476,12 +593,13 @@ object TextBlocks {
                     if (step >= MIN_STEP_EM * em) {
                         edge = max(edge ?: next.end(rtl), next.end(rtl))
                         if (direction > 0 && endsASentence(next.text)) sentenceBelow = true
+                        if (endsASentence(next.text) || SENTENCE_INSIDE.containsMatchIn(next.text)) prose = true
                         last = next
                     }
                     i += direction
                 }
             }
-            return edge?.let { Column(it, sentenceBelow) }.also { cache[line] = it }
+            return edge?.let { Column(it, sentenceBelow, prose) }.also { cache[line] = it }
         }
     }
 
@@ -503,6 +621,24 @@ object TextBlocks {
         val end = prev.end(rtl)
         if (end > column.edge + FULL_LINE_EM * em) return false
         return column.edge - end <= max(FULL_LINE_EM * em, firstWordWidth(line))
+    }
+
+    /**
+     * Whether [prev], a block's last line narrower than [MIN_PARAGRAPH_LINE_EM] font sizes, is full
+     * all the same: its column (see [Column]) is narrower than running text but no narrower than that,
+     * and running text ([Column.prose]), [prev] ends no sentence, [line] starts with no capital or
+     * digit (a name's or a label's next entry does), and [prev] ends short of the column's end by less
+     * than [FULL_LINE_EM] font sizes or [line]'s first word (with [FIRST_WORD_SLACK]), which would
+     * have fitted on it had the paragraph ended. A list's or a table's short entries end further short.
+     */
+    private fun fullInNarrowColumn(prev: Line, line: Line, rtl: Boolean, columns: Columns): Boolean {
+        if (endsASentence(prev.text) || startsAnEntry(line.text)) return false
+        val column = columns.of(prev, rtl) ?: return false
+        if (!column.prose) return false
+        val em = prev.size
+        val width = column.edge - prev.start(rtl)
+        if (width < MIN_PARAGRAPH_LINE_EM * em || width >= LONG_LINE_EM * em) return false
+        return column.edge - prev.end(rtl) <= max(FULL_LINE_EM * em, FIRST_WORD_SLACK * firstWordWidth(line))
     }
 
     /** Whether [text] ends with a full stop, a question or exclamation mark, a colon or an ellipsis, before any closing quote or bracket. */
@@ -542,11 +678,15 @@ object TextBlocks {
         // Department", "Invoice no. 12" over "Date: 3 May"), however they are aligned. Unless it is
         // full, as running text in a narrow column is ("Laufen, Straßenfotografie und" over "Ehrenamt").
         if (prevEnd - prevStart < LONG_LINE_EM * em && startsAnEntry(line.text) && !full(prev, line, rtl, columns)) return false
+        // A number alone under a number alone narrower than running text: a column's next amount ("-38.12" under "1,512.62"), not a line going on.
+        if (prevEnd - prevStart < LONG_LINE_EM * em && numbersOnly(prev.text) && numbersOnly(line.text)) return false
         // Centred text: the centres agree and the starts don't, or both lines are centred on the page.
         val centred = centresAlike && (abs(shift) > SAME_EDGE_EM * em || centredOnPage(prev.left, prev.right, pageWidth) && centredOnPage(line.left, line.right, pageWidth))
         if (startsAlike && !centred) {
             // A short line ends its paragraph: a list's or a table's entry, or a paragraph's last line.
-            if (prevEnd - prevStart < MIN_PARAGRAPH_LINE_EM * em) return false
+            // Not one full to the end of a column too narrow to tell by width alone (a newsletter's three
+            // columns are about 10 font sizes wide), which goes on as running text does.
+            if (prevEnd - prevStart < MIN_PARAGRAPH_LINE_EM * em && !fullInNarrowColumn(prev, line, rtl, columns)) return false
             val reach = max(block.end(rtl), end)
             if (reach - prevEnd > max(SHORT_LINE_EM * em, FIRST_WORD_SLACK * firstWordWidth(line))) return false
         }
@@ -615,7 +755,7 @@ object TextBlocks {
         return blocks.map { block ->
             SourceBlock(
                 block.lines.map { it.source }, text(block.lines), block.left, block.top, block.right, block.bottom,
-                block.size, block.bold, block.rtl, align.getValue(block),
+                block.size, block.bold, block.rtl, align.getValue(block), block.row,
             )
         }
     }
@@ -708,24 +848,60 @@ object TextBlocks {
         for (line in lines) {
             val text = line.text
             if (out.isNotEmpty()) {
-                val last = out.codePointBefore(out.length)
-                val next = text.codePointAt(0)
-                val hyphen = (last == '-'.code || last == '‐'.code) && out.length >= 2 && Character.isLetterOrDigit(out.codePointBefore(out.length - 1))
-                when {
-                    // A word broken at a soft hyphen.
-                    last == SOFT_HYPHEN -> out.setLength(out.length - 1)
-                    // "Vor-" "und Nachname", "short-" "and long-term": the hyphen stands for the end of the word after "und".
-                    hyphen && SUSPENDED.containsMatchIn(text) -> out.append(' ')
-                    // "exam-" "ple": a word broken at the line's end; "Jean-" "Pierre" and "COVID-" "19" keep their hyphen,
-                    // as does an address broken at its own ("www.reparons-" "lyon.fr", "dpo@library-" "exeter.org.uk").
-                    hyphen -> if (Character.isLowerCase(next) && Character.isLetter(out.codePointBefore(out.length - 1)) && !endsInAddress(out)) out.setLength(out.length - 1)
-                    else -> out.append(WordSpacing.between(last, next))
-                }
+                val joint = joint(out, text)
+                out.setLength(out.length - joint.drop)
+                out.append(joint.between)
             }
             out.append(text)
         }
         return out.toString()
     }
+
+    /**
+     * How a block's next line is joined on to the text before it: [drop] characters taken off the
+     * end of that text (a hyphen or a soft hyphen that only broke a word), then [between] put
+     * between the two (a space, or nothing).
+     */
+    class Joint(val drop: Int, val between: String)
+
+    /**
+     * How [next], a block's next line (trimmed, not empty), is joined on to [before], the block's
+     * text so far (not empty), as [group] joins a block's lines (see [Joint]).
+     */
+    fun joint(before: CharSequence, next: String): Joint {
+        val last = Character.codePointBefore(before, before.length)
+        val first = next.codePointAt(0)
+        val hyphen = (last == '-'.code || last == '‐'.code) && before.length >= 2 && Character.isLetterOrDigit(Character.codePointBefore(before, before.length - 1))
+        return when {
+            // A word broken at a soft hyphen.
+            last == SOFT_HYPHEN -> Joint(1, "")
+            // "Vor-" "und Nachname", "short-" "and long-term": the hyphen stands for the end of the word after "und".
+            hyphen && SUSPENDED.containsMatchIn(next) -> Joint(0, " ")
+            // "exam-" "ple": a word broken at the line's end; "Jean-" "Pierre" and "COVID-" "19" keep their hyphen,
+            // as does an address broken at its own ("www.reparons-" "lyon.fr", "dpo@library-" "exeter.org.uk").
+            hyphen -> if (Character.isLowerCase(first) && Character.isLetter(Character.codePointBefore(before, before.length - 1)) && !endsInAddress(before)) Joint(1, "") else Joint(0, "")
+            else -> Joint(0, WordSpacing.between(last, first))
+        }
+    }
+
+    /** Whether [text] ends a sentence: a full stop, a question or exclamation mark, a colon or an ellipsis, before any closing quote or bracket. */
+    internal fun endsSentence(text: String): Boolean = endsASentence(text)
+
+    /**
+     * The bullet or number [text] starts with as a list's item does ("•", "1.", "(iv)", "a)"; see
+     * [group]), without the space after it; null when it starts with none, or is nothing else.
+     */
+    internal fun markerOf(text: String): String? {
+        val match = MARKER.find(text) ?: return null
+        val marker = match.value.trimEnd()
+        return if (marker.length < text.trimEnd().length) marker else null
+    }
+
+    /** Whether [text] is a bullet or an item's or clause's number alone ("•", "2.", "3.1"), which [group] starts the block beside it after. */
+    internal fun isMarkerOnly(text: String): Boolean = MARKER_ONLY.matches(text.trim())
+
+    /** Whether [text] is a note's number or sign alone ("3", "*", "†"), as a footnote starts with. */
+    internal fun isNoteMark(text: String): Boolean = NOTE_MARK.matches(text.trim())
 
     /** Whether the last word of [text], which ends with a hyphen, is the start of an e-mail or web address: it has an "@", a "." or a "/". */
     private fun endsInAddress(text: CharSequence): Boolean {
