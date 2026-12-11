@@ -382,7 +382,13 @@ internal object FontCleanup {
         // Whether each font the pages share tells the order, found while the fonts are as they were.
         val tellers = identitySet<COSDictionary>()
         val firsts = identitySet<COSDictionary>()
+        // Fonts that number their letters by first use whose staying pages show a code a page that went showed first
+        // in no way a viewer copies out as typed (see [unspoken]).
+        val unspokenFor = identitySet<COSDictionary>()
         val spacesOf = IdentityHashMap<COSDictionary, Spaces>()
+        val settled = IdentityHashMap<COSDictionary, Int>()
+        // The first place a page that stays may show any font without being read to its end, or a page that is neither.
+        val unreadFrom = (unreadThere.map { places[it] ?: 0 } + places.filter { (page, _) -> page !in stays && page !in goes }.values).minOrNull() ?: Int.MAX_VALUE
         if (renumbering) {
             for ((font, codes) in hidden.shown) {
                 val kept = shownThere.shown[font] ?: continue
@@ -392,8 +398,10 @@ internal object FontCleanup {
                 val understood = try {
                     if (shownFirstThere(codes, kept)) firsts += font
                     if (tells(font, codes, kept) || font in firsts && mayTellUnseen(font, codes, kept)) tellers += font
+                    if (FontRenumbering.byFirstUse(font, font in firsts, font in tellers) && unspoken(font, codes, kept)) unspokenFor += font
                     val size = codeBytes(font)
                     if (size != 0) spacesOf[font] = spaceCodes(font, size, cache)
+                    settled[font] = settledCodes(codes, kept, unreadFrom)
                     true
                 } catch (_: Exception) {
                     false
@@ -467,6 +475,18 @@ internal object FontCleanup {
             }
         }
 
+        // The boxes of the fonts that may be numbered again, before they forget and after: see FontRenumbering.Boxes.
+        val boxes = if (renumbering) {
+            try {
+                FontRenumbering.Boxes(hidden.shown.keys.filter { font -> font !in whole && shownThere.shown[font]?.all == false })
+            } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+        } else {
+            null
+        }
         var users: Map<COSBase, Int>? = null
         val usersOnce = { users ?: usersOf(doc).also { users = it } }
         // First what can't fail: a font no page that stays shows text with is emptied. Then each of
@@ -479,7 +499,7 @@ internal object FontCleanup {
             val kept = shownThere.shown[font] ?: continue
             if (kept.all) continue
             try {
-                forgetSome(doc, font, codes, kept, usersOnce, cache)
+                forgetSome(doc, font, codes, kept, usersOnce, cache, renumber)
             } catch (e: Stopped) {
                 throw e
             } catch (_: Exception) {
@@ -492,11 +512,19 @@ internal object FontCleanup {
         // Then the fonts that number their letters by first use are numbered again, where that is
         // understood beyond doubt; the others still tell, and the user is told of those.
         if (!renumbering) return
+        // Where the boxes can't be known, every font counts as one whose box says too much.
+        val leaking = try {
+            boxes?.leaking()
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
+            null
+        }
         val wanted = hidden.shown.mapNotNull { (font, _) ->
             val kept = shownThere.shown[font] ?: return@mapNotNull null
             val spaces = spacesOf[font] ?: return@mapNotNull null
             if (kept.all) return@mapNotNull null
-            FontRenumbering.Wanted(font, kept.set, spaces, first = font in firsts, tells = font in tellers)
+            FontRenumbering.Wanted(font, kept.set, spaces, first = font in firsts, tells = font in tellers, leaks = leaking == null || font in leaking, settled = settled[font] ?: 0)
         }
         val done = try {
             FontRenumbering.renumber(
@@ -514,7 +542,74 @@ internal object FontCleanup {
         } catch (_: StackOverflowError) {
             emptySet()
         }
-        telling(tellers.count { it !in done })
+        telling(tellers.count { it !in done || it in unspokenFor } + unspokenFor.count { it !in tellers })
+    }
+
+    /**
+     * Whether a page that goes was the first to show a code that a page that stays shows, and what a
+     * page that stays copies out for it may be what only that page typed: a font may give such a code
+     * an entry in its map with the text of the group of letters that first used its glyph (and a code
+     * without an entry copies out as the character with its own number), and numbering the codes
+     * again changes neither. That is so where no page that stays shows the code bare ([Codes.bare]),
+     * and where one does but the entry is a group, more than one character of which is not plain
+     * ASCII (a letter and its accent typed apart, the letters of a script that joins them): the
+     * glyph is then the same whichever way the group was typed, and the staying page copies out the
+     * going page's typing. An entry of ASCII letters alone (ffi, fi) is what any page would have
+     * typed for that glyph. Nothing is said where what the pages that go show isn't known, or where
+     * the map can't be read.
+     */
+    private fun unspoken(font: COSDictionary, gone: Codes, kept: Codes): Boolean {
+        if (gone.all || kept.all) return false
+        val seen = BitSet()
+        var entries: Map<Int, String>? = null
+        var read = false
+        for ((first, going) in firstsOf(gone, kept)) {
+            val code = first.toInt()
+            if (seen[code]) continue
+            seen.set(code)
+            if (!going || !kept.set[code]) continue
+            if (!kept.bare[code]) return true
+            if (!read) {
+                entries = entriesOf(font)
+                read = true
+            }
+            if (entries?.get(code)?.let { isGroup(it) } == true) return true
+        }
+        return false
+    }
+
+    /** What [font]'s /ToUnicode says of each code (UTF-16BE in hexadecimal digits, see [FontForgetting.letters]), or null where there is none or it isn't understood. */
+    private fun entriesOf(font: COSDictionary): Map<Int, String>? {
+        val size = codeBytes(font)
+        val map = font.getDictionaryObject(COSName.TO_UNICODE) as? COSStream ?: return null
+        if (size == 0) return null
+        return try {
+            FontForgetting.letters(String(bytesOf(map), Charsets.ISO_8859_1), 2 * size)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Whether the map entry [hex] (UTF-16BE, in hexadecimal digits) is more than one character of which one
+     * is not ASCII. A variation selector or a joiner doesn't count as one: a heart emoji with its selector
+     * is the one letter, typed with or without it.
+     */
+    private fun isGroup(hex: String): Boolean {
+        if (hex.length % 4 != 0) return false
+        val text = StringBuilder()
+        for (at in hex.indices step 4) text.append(hex.substring(at, at + 4).toInt(16).toChar())
+        var characters = 0
+        var plain = true
+        var at = 0
+        while (at < text.length) {
+            val character = text.codePointAt(at)
+            at += Character.charCount(character)
+            if (character in 0xFE00..0xFE0F || character in 0xE0100..0xE01EF || character == 0x200C || character == 0x200D) continue
+            characters++
+            if (character > 0x7F) plain = false
+        }
+        return characters > 1 && !plain
     }
 
     /**
@@ -533,6 +628,24 @@ internal object FontCleanup {
             if (going) return true
         }
         return false
+    }
+
+    /**
+     * How many codes, from 1 on, the pages that stay show first one after the other in that order
+     * before any page that goes (or one read only in part, from [unreadFrom] on) may show the font:
+     * the pages in their order, up to the first page that goes and shows it. Where a font numbers its
+     * letters by first use, those letters are a fact of those pages alone: the same whatever the
+     * pages that go show, and so is the letter at any of those codes.
+     */
+    private fun settledCodes(gone: Codes, kept: Codes, unreadFrom: Int): Int {
+        if (gone.all || kept.all) return 0
+        val limit = minOf(unreadFrom.toLong(), gone.firsts.firstOrNull()?.let { it ushr 32 } ?: Long.MAX_VALUE)
+        var settled = 0
+        for (first in kept.firsts) {
+            if ((first ushr 32) >= limit || first.toInt() != settled + 1) break
+            settled++
+        }
+        return settled
     }
 
     /** Each code as the pages show it, in their order: the place of the page and the code; and whether it is a page that goes. */
@@ -593,8 +706,9 @@ internal object FontCleanup {
      * (FontRenumbering.named) is taken so where its map lists no code the pages don't show (cairo's
      * lists those used and no other; a font that keeps a whole font's map, as Word's, is in an
      * order of its own), or what they show isn't known: numbering it again changes the font alone.
-     * A Type 1 one isn't numbered again, so it is counted: taken so only where its map is also out
-     * of the order of its codes, as cairo's is (other writers list the codes in their order).
+     * A Type 1 one is taken so only where its map is also out of the order of its codes, as cairo's
+     * is (other writers list the codes in their order); numbered again where it is of a shape
+     * FontRenumbering knows, it is no longer counted.
      */
     private fun mayTellUnseen(font: COSDictionary, gone: Codes, kept: Codes): Boolean {
         val named = FontRenumbering.named(font)
@@ -676,7 +790,7 @@ internal object FontCleanup {
     }
 
     /** Makes [font] forget the codes the pages that go show ([codes]) and none that stays does ([kept]). */
-    private fun forgetSome(doc: PDDocument, font: COSDictionary, codes: Codes, kept: Codes, usersOnce: () -> Map<COSBase, Int>, cache: Cache) {
+    private fun forgetSome(doc: PDDocument, font: COSDictionary, codes: Codes, kept: Codes, usersOnce: () -> Map<COSBase, Int>, cache: Cache, renumber: Boolean) {
         val size = codeBytes(font)
         if (size == 0) return
         // The codes to forget: those the pages that go show and none that stays does, or, when
@@ -699,20 +813,22 @@ internal object FontCleanup {
         }
         // A font PDFBox can't read stays whole: whether its space would stay as wide isn't known.
         val before = facts.seen ?: return
-        forgetCodes(doc, font, before, kept.set, spaces.codes, dropped, unmapping, usersOnce, cache)
+        // For a redaction, code 32's glyph, which stays for its width alone, has no outline: it is the letter that is
+        // the 32nd by first use (see [pruneTrueType]).
+        forgetCodes(doc, font, before, kept.set, spaces.codes, dropped, unmapping, usersOnce, cache, hollowSpace = renumber && unmapsSpace)
     }
 
-    /**
-     * The names of the fonts that [styles] set (each a /DA: a few operators that end with the
-     * font's name and size before Tf); null if one of them can't be read, or is no text.
-     */
     /** Whether [font], or the font a composite one is made of, comes with its program. */
     private fun embedded(font: COSDictionary): Boolean =
         (listOf(font) + items(font.getDictionaryObject(COSName.DESCENDANT_FONTS)).filterIsInstance<COSDictionary>()).any { part ->
             (part.getDictionaryObject(COSName.FONT_DESC) as? COSDictionary)?.let { descriptor -> PROGRAM_KEYS.any(descriptor::containsKey) } == true
         }
 
-    private fun fontsNamed(styles: List<COSBase?>): Set<COSName>? {
+    /**
+     * The names of the fonts that [styles] set (each a /DA: a few operators that end with the
+     * font's name and size before Tf); null if one of them can't be read, or is no text.
+     */
+    internal fun fontsNamed(styles: List<COSBase?>): Set<COSName>? {
         val names = HashSet<COSName>()
         for (style in styles) {
             if (style == null) continue
@@ -750,9 +866,10 @@ internal object FontCleanup {
      * as wide as /Widths says; and a name of no Latin letter makes a font without flags symbolic to
      * it. So where that changes, the names are put back, and where the space isn't as wide as before,
      * the widths; if it still isn't the same, the whole font is. The map forgets the codes [unmapping]
-     * says to: those [dropped] says to, and code 32 where it stays only for its width ([Spaces.unmapped]).
+     * says to: those [dropped] says to, and code 32 where it stays only for its width ([Spaces.unmapped]);
+     * with [hollowSpace], a TrueType program also empties the glyph of that code (see [pruneTrueType]).
      */
-    private fun forgetCodes(doc: PDDocument, font: COSDictionary, before: Seen, kept: BitSet, spaces: BitSet, dropped: Dropped, unmapping: Dropped, users: () -> Map<COSBase, Int>, cache: Cache) {
+    private fun forgetCodes(doc: PDDocument, font: COSDictionary, before: Seen, kept: BitSet, spaces: BitSet, dropped: Dropped, unmapping: Dropped, users: () -> Map<COSBase, Int>, cache: Cache, hollowSpace: Boolean = false) {
         val descendant = items(font.getDictionaryObject(COSName.DESCENDANT_FONTS)).singleOrNull() as? COSDictionary
         val descriptor = (descendant ?: font).getDictionaryObject(COSName.FONT_DESC) as? COSDictionary
         val asItWas = listOfNotNull(font, descendant, descriptor).filter { it !is COSStream }.map { it to COSDictionary(it) }
@@ -763,7 +880,7 @@ internal object FontCleanup {
             }
         }
         try {
-            if (font.getCOSName(COSName.SUBTYPE) == COSName.TYPE3) pruneCharProcs(doc, font, kept, spaces, dropped) else pruneProgram(doc, font, kept, spaces, dropped, users, cache)
+            if (font.getCOSName(COSName.SUBTYPE) == COSName.TYPE3) pruneCharProcs(doc, font, kept, spaces, dropped) else pruneProgram(doc, font, kept, spaces, dropped, users, cache, hollowSpace)
             pruneToUnicode(doc, font, unmapping, cache)
             // The lists of every glyph the font program has, by name (/CharSet) or by CID (/CIDSet),
             // would still name those now dropped. No viewer needs either.
@@ -897,6 +1014,13 @@ internal object FontCleanup {
         var all = false
         val set = BitSet()
 
+        /**
+         * The codes shown bare: in a page's own content (not a form's or a look's), outside every
+         * marked-content sequence with /ActualText. Text in such a sequence is copied out as that
+         * says, whatever the font's map gives its codes.
+         */
+        val bare = BitSet()
+
         /** Each code once, in the order first shown: the place of the page that showed it, then the code, 32 bits each. */
         val firsts = ArrayList<Long>()
     }
@@ -1007,7 +1131,7 @@ internal object FontCleanup {
             }
         }
 
-        private fun show(font: Any?, bytes: ByteArray) {
+        private fun show(font: Any?, bytes: ByteArray, bare: Boolean) {
             // No font set: nothing is drawn with one of the document's.
             if (font == null) return
             if (font !is COSDictionary) throw NotUnderstood()
@@ -1025,6 +1149,7 @@ internal object FontCleanup {
                     codes.set.set(code)
                     codes.firsts += (place.toLong() shl 32) or code.toLong()
                 }
+                if (bare) codes.bare.set(code)
                 i += size
             }
         }
@@ -1052,6 +1177,10 @@ internal object FontCleanup {
             watch?.began(source)
             var font = source.origin.font
             val saved = ArrayList<Any?>()
+            // The marked-content sequences open, each whether it has an /ActualText; and how many have.
+            val marks = ArrayList<Boolean>()
+            var spans = 0
+            val own = source.origin.kind == FontRenumbering.PAGE
             for (operation in ops) {
                 val args = operation.args
                 if (!wellFormed(operation.op, args)) throw NotUnderstood()
@@ -1083,19 +1212,26 @@ internal object FontCleanup {
                     }
                     // Word spacing widens what code 32 shows, whichever letter it is.
                     "Tw" -> if ((args[0] as Double) != 0.0) watch?.met(FontRenumbering.Met.SPACING)
+                    "BMC" -> marks += false
+                    "BDC" -> {
+                        val span = hasActualText(args[1], resources)
+                        marks += span
+                        if (span) spans++
+                    }
+                    "EMC" -> if (marks.isNotEmpty() && marks.removeAt(marks.lastIndex)) spans--
                     "Tj", "'" -> (args[0] as ContentTokens.Str).let {
                         watch?.shown(font, it)
-                        show(font, it.bytes)
+                        show(font, it.bytes, own && spans == 0)
                     }
                     "\"" -> (args[2] as ContentTokens.Str).let {
                         if ((args[0] as Double) != 0.0) watch?.met(FontRenumbering.Met.SPACING)
                         watch?.shown(font, it)
-                        show(font, it.bytes)
+                        show(font, it.bytes, own && spans == 0)
                     }
                     "TJ" -> for (item in args[0] as List<*>) {
                         if (item is ContentTokens.Str) {
                             watch?.shown(font, item)
-                            show(font, item.bytes)
+                            show(font, item.bytes, own && spans == 0)
                         } else if (item !is Double) {
                             throw NotUnderstood()
                         }
@@ -1177,6 +1313,20 @@ internal object FontCleanup {
                 }
             }
         }
+    }
+
+    /**
+     * Whether the properties of a marked-content sequence ([properties]: an inline dictionary, or the
+     * name of one among the /Properties of [resources]) give it an /ActualText. A name that leads
+     * nowhere is taken to: what it names is not known.
+     */
+    private fun hasActualText(properties: Any?, resources: COSDictionary): Boolean = when (properties) {
+        is Map<*, *> -> properties.containsKey("ActualText")
+        is ContentTokens.Name -> {
+            val named = (resources.getDictionaryObject(COSName.PROPERTIES) as? COSDictionary)?.getDictionaryObject(COSName.getPDFName(nameText(properties.bytes)))
+            named !is COSDictionary || named.containsKey(COSName.ACTUAL_TEXT)
+        }
+        else -> true
     }
 
     /** The resource of the kind [kind] that the name [operand] names among [resources]; throws when there is none. */
@@ -1483,7 +1633,7 @@ internal object FontCleanup {
      * font's program is missing or can't be read, the code's glyph has no name in the encoding (as
      * code 128 in the standard encoding) and its own width is 0. PDFBox and Android don't use it.
      */
-    private val PDFJS_SPACE_CODES = intArrayOf(0x20, 0x2212, 0x31, 0x69, 0x49)
+    internal val PDFJS_SPACE_CODES = intArrayOf(0x20, 0x2212, 0x31, 0x69, 0x49)
 
     /**
      * Sets the widths of the dropped codes to 0 (a new array: the old one may be another font's too).
@@ -1567,7 +1717,7 @@ internal object FontCleanup {
     }
 
     /** An /Encoding's /Differences as code → glyph name, or null when it isn't as the format has it. */
-    private fun differencesOf(encoding: COSDictionary?): TreeMap<Int, COSName>? {
+    internal fun differencesOf(encoding: COSDictionary?): TreeMap<Int, COSName>? {
         val out = TreeMap<Int, COSName>()
         val list = encoding?.getDictionaryObject(COSName.DIFFERENCES) as? COSArray ?: return out
         var code: Double? = null
@@ -1775,7 +1925,7 @@ internal object FontCleanup {
      * ([pruneType1]). Every other font program is left as it is, as is one two fonts share, and
      * one of a descriptor that holds more than one program (viewers differ in which they draw with).
      */
-    private fun pruneProgram(doc: PDDocument, font: COSDictionary, kept: BitSet, spaces: BitSet, dropped: Dropped, users: () -> Map<COSBase, Int>, cache: Cache) {
+    private fun pruneProgram(doc: PDDocument, font: COSDictionary, kept: BitSet, spaces: BitSet, dropped: Dropped, users: () -> Map<COSBase, Int>, cache: Cache, hollowSpace: Boolean = false) {
         val composite = font.getCOSName(COSName.SUBTYPE) == COSName.TYPE0
         var holder = font
         if (composite) {
@@ -1795,7 +1945,7 @@ internal object FontCleanup {
         }
         val kind = holder.getCOSName(COSName.SUBTYPE)
         val changed = when (key) {
-            COSName.FONT_FILE2 -> if (composite || kind == COSName.TRUE_TYPE) pruneTrueType(font, holder, descriptor, program, composite, kept, spaces, dropped, cache) else null
+            COSName.FONT_FILE2 -> if (composite || kind == COSName.TRUE_TYPE) pruneTrueType(font, holder, descriptor, program, composite, kept, spaces, dropped, cache, hollowSpace) else null
             COSName.FONT_FILE3 -> if (kind == (if (composite) COSName.CID_FONT_TYPE0 else COSName.TYPE1)) pruneCompact(font, file, program, composite, kept, spaces, dropped) else null
             else -> if (kind == COSName.TYPE1) pruneType1(font, file, program, kept, spaces, dropped) else null
         } ?: return
@@ -1812,13 +1962,25 @@ internal object FontCleanup {
      * composite font whose codes are its CIDs (Identity-H or -V) with TrueType outlines, a one-byte
      * TrueType font with its own encoding and a single (1, 0) table, as LibreOffice and ReportLab make
      * them, or one that names its letters, as Word makes them (see [namedGlyphs]).
+     *
+     * With [hollowSpace], where each code leads to its glyph by its number, the glyph of code 32,
+     * which no page that stays shows and which stays only for its width (the map gives no
+     * space), loses its outline and its characters but keeps its width, unless a code that
+     * stays, or a glyph that does, uses it too: the 32nd letter by first use is not left to be drawn.
      */
-    private fun pruneTrueType(font: COSDictionary, holder: COSDictionary, descriptor: COSDictionary, program: ByteArray, composite: Boolean, kept: BitSet, spaces: BitSet, dropped: Dropped, cache: Cache): Program? {
+    private fun pruneTrueType(font: COSDictionary, holder: COSDictionary, descriptor: COSDictionary, program: ByteArray, composite: Boolean, kept: BitSet, spaces: BitSet, dropped: Dropped, cache: Cache, hollowSpace: Boolean = false): Program? {
         val glyphs = if (composite) compositeGlyphs(holder, cache) else simpleGlyphs(font, descriptor, program)
         val needed: BitSet
         val blanked: BitSet
+        var hollow = BitSet()
         if (glyphs != null) {
-            needed = glyphs.of(kept).apply { or(glyphs.of(spaces)) }
+            needed = glyphs.of(kept)
+            if (hollowSpace && spaces[32] && !kept[32]) {
+                hollow = glyphs.of(BitSet().apply { set(32) }).apply { andNot(needed) }
+                needed.or(glyphs.of((spaces.clone() as BitSet).apply { clear(32) }))
+            } else {
+                needed.or(glyphs.of(spaces))
+            }
             // The codes dropped are those up to the font's last code (see Dropped).
             blanked = glyphs.of(dropped.set)
         } else {
@@ -1828,7 +1990,7 @@ internal object FontCleanup {
         }
         // The program's own table of characters says which letter a glyph is where the codes don't
         // go through it (a composite font), or go through it by the letters' names: it forgets them too.
-        val result = FontForgetting.blankGlyphs(program, needed.codes().toList(), { blanked[it] }, names = composite || glyphs == null) ?: return null
+        val result = FontForgetting.blankGlyphs(program, needed.codes().toList(), { blanked[it] }, names = composite || glyphs == null, hollow = { hollow[it] }) ?: return null
         if (result === program) return null
         return Program(result, mapOf<COSName, COSBase>(COSName.LENGTH1 to COSInteger.get(result.size.toLong())))
     }

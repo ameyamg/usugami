@@ -760,15 +760,17 @@ old "PDFer".
 - **What comes over:** the text in reading order, a page's columns one after another and
   right-to-left text in its order; headings, found by their size (up to three levels); bold,
   italic and raised text such as note numbers; lists with their bullets or numbers as written;
-  tables where the rows line up; and the pictures the pages show, in their place. A paragraph cut
-  by a page's end is joined again where that is certain.
+  tables where the rows line up; the pictures the pages show, in their place; and links to web
+  pages, e-mail addresses and phone numbers, as links on the words they cover. A paragraph cut by
+  a page's end is joined again where that is certain.
 - The table of contents comes from the PDF's bookmarks, or else from its headings, and a new
   chapter starts at each top heading or bookmark. The PDF's title and author go into the book (a
   PDF without a title gives the book the file's name). It is an EPUB 3 book with an EPUB 2 table
   of contents as well, for older readers.
 - **Left out:** headers, footers and page numbers repeated on the pages (in a PDF of 4 pages or
   more), drawings made of lines and shapes such as charts, colours, the exact fonts and the page's
-  layout, and text in form fields and comments. Notes under the result say what was left out; see
+  layout, and text in form fields and comments. Links that jump to another place in the PDF keep
+  their words as plain text. Notes under the result say what was left out; see
   *What can't PDF to EPUB and PDF to Word do?* under
   [Questions and troubleshooting](#questions-and-troubleshooting).
 - **Read pages without text** (Usugami and Usugami OCR; on at first) reads scanned pages with text
@@ -788,7 +790,8 @@ old "PDFer".
   PDF to EPUB on Home and in Choose a tool.
 - It carries over what PDF to EPUB does: the text in reading order, headings (in Word's Heading 1,
   2 and 3 styles), bold, italic and raised text, lists under a hanging indent, tables and
-  pictures, and the PDF's title and author. It leaves out the same, and reads scanned pages, or
+  pictures, web links (blue and underlined, in Word's Hyperlink style), and the PDF's title and
+  author. It leaves out the same, and reads scanned pages, or
   puts them in as pictures, the same way in each edition.
 - **The pages** are the size of the PDF's first page, with margins of 2.54 cm (less on a small
   page); a page wider than Word allows (22 inches) is narrowed, and one too long is cut shorter.
@@ -1347,21 +1350,34 @@ text of the rest of that page (it is still there to read, as a picture).
   say, with its repeated letters left out. Usugami numbers such a font's letters and glyphs
   again, in an order that depends only on the letters left, and writes the text of the pages
   without boxes again to match: they look and copy out exactly as before, only the bytes of their
-  text change. Where it can't do that beyond doubt, it leaves the font as it is and tells you:
-  for fonts in the Type 1, CFF or Type 3 format (OpenType fonts with PostScript outlines such as
-  Inter, older PostScript fonts, colour emoji), a font a form field is written in, some fonts for
-  Indian scripts, and some of cairo's fonts for Chinese, Japanese, Greek or Cyrillic letters.
-  Turning on **Save every page as a picture** rules it out (so does a box on every page): every
-  page is then a picture, and the fonts the pages used are emptied.
+  text change. That includes the fonts LibreOffice writes for OpenType files with PostScript
+  outlines (David, Inter), cairo's copies of them and its own fonts for such files, LibreOffice's
+  emoji that are pictures (from a bitmap emoji font such as Noto Color Emoji), and a font a form
+  only lists. Where it can't do that beyond doubt, it leaves the font as it is and tells you: for
+  older PostScript fonts in the Type 1 format (such as Charter), for fonts with PostScript
+  outlines (the CFF format) that aren't of the shape cairo writes, for Type 3 fonts other than
+  those emoji pictures (cairo's, and LibreOffice's emoji from a colour-layer font such as Segoe UI
+  Emoji), for a font a form field may be written in, for some fonts for Indian scripts, for some
+  of cairo's fonts for Chinese, Japanese, Greek or Cyrillic letters, and for a font whose box
+  still says how big a letter only a redacted page showed was. It also tells you when a font still
+  holds the text a redacted page typed for a letter that a page you didn't box shows: a letter set
+  only inside text that stands for other text, or one that copies out as the text of a group of
+  letters that a redacted page typed first (a letter and its accent typed apart, the letters of a
+  script that joins them). Numbering again can't change that. It doesn't change how cairo splits
+  a font with many letters into subsets, by when each letter was first used, and doesn't tell you
+  of it: which letters share a subset can still depend on the letters the redacted pages used
+  first. Turning on **Save every page as a picture** rules these out (so does a box on every
+  page): every page is then a picture, and the fonts the pages used are emptied.
 - **What a box can't hide:** anything you didn't box, on any page. The length of a black bar from
   Find text is the length of the text under it, so a short name and a long one look different:
   turn on **Black out the whole line** where that matters, and every box is saved from edge to
-  edge of the page, with the other words on its line hidden too (for a box Find text put on
-  writing that runs down the page, from the top edge to the bottom one; a box you draw yourself
-  is always stretched from left to right). A box from Find text is as tall as the font says
-  its letters are, so in writing with very tall or deep strokes (Urdu in Nastaliq, Khmer,
-  Tibetan) a stroke can reach out of the box: check such a box and draw a bigger one where
-  needed.
+  edge of the page, with the other words on its line hidden too (along writing that runs down the
+  page, from the top edge to the bottom one, for a box you drew as for one Find text made; a box
+  on writing that runs both ways is saved both ways; where Usugami can't tell which way the
+  writing runs, as in a scan with no text, from left to right). A box from Find text is as tall
+  as the font says its letters are, so in writing with very tall or deep strokes (Urdu in
+  Nastaliq, Khmer, Tibetan) a stroke can reach out of the box: check such a box and draw a bigger
+  one where needed.
 - **Your original file isn't changed.** Redact PDF saves a new PDF. Share that one, and delete the
   original yourself if nobody should find it.
 - **Find text** finds text the PDF stores as text, and what comments say (a comment that has it
@@ -1408,7 +1424,14 @@ PDF's text and pictures, not its look, and it has limits:
   covering nearly the whole of a page that has text, such as the scan under a scanned page's text
   layer, or a background; the same picture at the same place on half the pages or more, such as a logo
   in a header; and stencil masks (a shape filled with a colour).
-- **Links** don't work in the e-book or document; their text is kept.
+- **Links:** a link to a web page, an e-mail address or a phone number (an http, https, mailto or
+  tel address) is a link in the e-book and a blue, underlined hyperlink in Word, on the words it
+  covers. A full stop or comma right after it, and a bracket or quote around it, stay out of it.
+  Links that jump to another place in the PDF, such as a contents page's, stay plain text, and so
+  do links to anything else (a script, a file), hidden links, links over pictures, links on pages
+  read with text recognition and a link whose box covers more than half the page. Where a PDF draws
+  a link's box off its words, the link covers the letters under the box, so it can start or end
+  inside a word.
 - **Japanese or Chinese written down the page** comes out across the page, in reading order.
 - **Scanned pages** (Usugami and Usugami OCR) are read with text recognition, whose paragraphs and
   tables are rougher than those of a PDF's own text. A page it finds no text on, or fails on, goes
@@ -1700,8 +1723,8 @@ core/                 plain-Kotlin PDF engine with JVM unit tests: PDF writer, p
                       and PDF to EPUB and PDF to Word's document whose text flows: a
                       page's lines made into headings, lists, tables and paragraphs, with
                       running headers and footers left out (FlowDocument.kt, FlowBuilder.kt),
-                      and its EPUB and Word writers (EpubWriter.kt, DocxWriter.kt,
-                      FlowWriting.kt)
+                      the web links it keeps on their words (WebLinks.kt), and its EPUB and
+                      Word writers (EpubWriter.kt, DocxWriter.kt, FlowWriting.kt)
 ocr-native/           Usugami OCR's native library: ncnn built from source with a small JNI
                       bridge (only the ocr edition contains it)
 tools/                validate_pdfs.py (checks output with independent PDF tools),

@@ -80,6 +80,25 @@ object FontReordering {
             return sha.digest().also { digests[glyph] = it }
         }
 
+        /** The program's design units to the em (head), 0 where it says none. */
+        val unitsPerEm: Int get() = table("head")?.let { u16(program, it.offset + 18) } ?: 0
+
+        /**
+         * The box of all the glyphs' outlines (xMin, yMin, xMax, yMax) as their headers give it, in
+         * design units; null where no glyph has an outline.
+         */
+        fun box(): IntArray? {
+            var out: IntArray? = null
+            for (glyph in 0 until count) {
+                if (starts[glyph + 1] - starts[glyph] < 10) continue
+                val at = table("glyf")!!.offset + starts[glyph]
+                if (s16(program, at) == 0) continue
+                val next = intArrayOf(s16(program, at + 2), s16(program, at + 4), s16(program, at + 6), s16(program, at + 8))
+                out = out?.let { intArrayOf(minOf(it[0], next[0]), minOf(it[1], next[1]), maxOf(it[2], next[2]), maxOf(it[3], next[3])) } ?: next
+            }
+            return out
+        }
+
         /** Whether the program's name table holds [text], in the one-byte form of a Mac name or in UTF-16 as Windows has it. */
         fun names(text: String): Boolean {
             val name = table("name") ?: return false
@@ -240,22 +259,28 @@ object FontReordering {
      * order of their digests, each led to the first glyph that looks the same. [size] is how many
      * codes there may be (256 or 65536). Null where a code other than 0 leads to glyph 0 or past the
      * program's glyphs, or two live codes would need more than [size] codes.
+     *
+     * With a [pinned] code (live, other than 0), it keeps its number and the others are numbered 1
+     * and up around it, skipping that number: for a font whose space is the letter at one code
+     * (32), which is the same in every version of the document. Null where another code's record is
+     * equal to its own, or there are too few others to fill the numbers below it.
      */
-    fun plan(glyphs: Glyphs, live: Collection<Int>, size: Int, identity: Boolean, glyphOf: (Int) -> Int, records: (Int) -> Array<ByteArray>?): Plan? {
+    fun plan(glyphs: Glyphs, live: Collection<Int>, size: Int, identity: Boolean, glyphOf: (Int) -> Int, pinned: Int = -1, records: (Int) -> Array<ByteArray>?): Plan? {
         val coded = live.filter { it != 0 }.distinct().sorted()
         if (coded.any { it !in 0 until size }) return null
         val glyphs0 = coded.map { glyphOf(it) }
         if (glyphs0.any { it <= 0 || it >= glyphs.count }) return null
         val withDigest = coded.mapIndexed { i, code -> (records(code) ?: return null) + glyphs.digest(glyphs0[i]) }
-        val places = places(withDigest)
+        // Each live code's new number.
+        val newOf = newNumbers(withDigest, coded, pinned) ?: return null
         val codes = IntArray(size) { -1 }
         if (0 in live) codes[0] = 0
-        coded.forEachIndexed { i, code -> codes[code] = places[i] + 1 }
-        val newCodes = (places.maxOrNull() ?: -1) + 2
+        coded.forEachIndexed { i, code -> codes[code] = newOf[i] }
+        val newCodes = (newOf.maxOrNull() ?: 0) + 1
         if (newCodes > size) return null
         // The old glyph of each new code, the first code of the equal ones standing for them all.
         val glyphOfNew = IntArray(newCodes)
-        coded.forEachIndexed { i, _ -> glyphOfNew[places[i] + 1] = glyphs0[i] }
+        coded.indices.forEach { glyphOfNew[newOf[it]] = glyphs0[it] }
 
         val order = ArrayList<Int>()
         order += 0
@@ -277,9 +302,35 @@ object FontReordering {
             if (newGlyph[old] < 0) newGlyph[old] = byCode[code]
         }
         // Every old glyph of a live code leads where its code does.
-        coded.forEachIndexed { i, _ -> if (newGlyph[glyphs0[i]] < 0) newGlyph[glyphs0[i]] = byCode[places[i] + 1] }
+        coded.forEachIndexed { i, _ -> if (newGlyph[glyphs0[i]] < 0) newGlyph[glyphs0[i]] = byCode[newOf[i]] }
         addParts(glyphs, order, first, newGlyph)
         return Plan(codes, order.toIntArray(), newGlyph, if (identity) null else byCode)
+    }
+
+    /**
+     * The new number of each of the live codes [coded] (sorted, none of them 0) whose records are
+     * [records]: 1 and up in the order of the records, equal ones as one. With a [pinned] code (one of
+     * [coded], 1 or more) it keeps its number and the others are numbered around it, skipping that
+     * number; null where another code's record is equal to its own, or there are too few others to
+     * fill the numbers below it.
+     */
+    internal fun newNumbers(records: List<Array<ByteArray>>, coded: List<Int>, pinned: Int): IntArray? {
+        val newOf = IntArray(coded.size)
+        if (pinned < 0) {
+            val places = places(records)
+            coded.indices.forEach { newOf[it] = places[it] + 1 }
+        } else {
+            val at = coded.indexOf(pinned)
+            if (at < 0 || pinned < 1) return null
+            val others = coded.indices.filter { it != at }
+            if (others.any { compare(records[it], records[at]) == 0 }) return null
+            val places = places(others.map { records[it] })
+            // The numbers below the pinned one must all be taken: none is left empty.
+            if ((places.maxOrNull() ?: -1) + 1 < pinned - 1) return null
+            newOf[at] = pinned
+            others.forEachIndexed { k, i -> newOf[i] = if (places[k] + 1 < pinned) places[k] + 1 else places[k] + 2 }
+        }
+        return newOf
     }
 
     /**
@@ -472,12 +523,22 @@ object FontReordering {
      * order), to within one of those and a unit of the font's own: writers round or cut it off.
      */
     private fun isFontBox(head: ByteArray, fontBox: DoubleArray?): Boolean {
-        if (fontBox == null || fontBox.size != 4 || fontBox.any { it.isNaN() || it.isInfinite() }) return false
-        val em = u16(head, 18)
-        if (em == 0) return false
-        val scale = em / 1000.0
+        if (fontBox == null) return false
+        val edges = IntArray(4) { s16(head, 36 + 2 * it) }
+        return touched(edges, u16(head, 18), fontBox).all { it }
+    }
+
+    /**
+     * Which edges (left, bottom, right, top) of [fontBox], the box a PDF gives a font in thousandths
+     * of the em (corners in any order), the box [box] of glyphs, in [unitsPerEm] units to the em, reaches:
+     * to within one of those thousandths and a unit of the font's own, as writers round or cut it off.
+     * None where either is missing or isn't a number.
+     */
+    fun touched(box: IntArray?, unitsPerEm: Int, fontBox: DoubleArray?): BooleanArray {
+        if (box == null || box.size != 4 || fontBox == null || fontBox.size != 4 || fontBox.any { it.isNaN() || it.isInfinite() } || unitsPerEm == 0) return BooleanArray(4)
+        val scale = unitsPerEm / 1000.0
         val corners = doubleArrayOf(minOf(fontBox[0], fontBox[2]), minOf(fontBox[1], fontBox[3]), maxOf(fontBox[0], fontBox[2]), maxOf(fontBox[1], fontBox[3]))
-        return (0 until 4).all { k -> kotlin.math.abs(s16(head, 36 + 2 * k) - corners[k] * scale) <= scale + 1 }
+        return BooleanArray(4) { k -> kotlin.math.abs(box[k] - corners[k] * scale) <= scale + 1 }
     }
 
     /**
@@ -642,6 +703,34 @@ object FontReordering {
             i += size
         }
         return out
+    }
+
+    /**
+     * Whether names that are one prefix and decimal digits are only the order of the codes they
+     * name: [numbers], the digits' values for the codes in their order, rise, and none is over
+     * [most] (real glyph numbers lie above the count of a subset's codes, so a few emoji do not
+     * look ordinal by chance).
+     */
+    fun ordinal(numbers: List<Long>, most: Long): Boolean =
+        numbers.isNotEmpty() && numbers.all { it in 0..most } && numbers.zipWithNext().all { (a, b) -> a < b }
+
+    private val ORDINAL = Regex("(\\D*)(\\d{1,9})")
+
+    /**
+     * Whether [names], those of glyphs in the order the program holds them, are one prefix and
+     * decimal digits that rise with that order and lie within [most] (see [ordinal]): names that
+     * are only the old order.
+     */
+    fun ordinalNames(names: List<String>, most: Long): Boolean {
+        var prefix: String? = null
+        val numbers = ArrayList<Long>()
+        for (name in names) {
+            val match = ORDINAL.matchEntire(name) ?: return false
+            if (prefix != null && prefix != match.groupValues[1]) return false
+            prefix = match.groupValues[1]
+            numbers += match.groupValues[2].toLong()
+        }
+        return ordinal(numbers, most)
     }
 
     /**

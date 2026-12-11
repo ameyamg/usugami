@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.platform.app.InstrumentationRegistry
@@ -64,12 +65,14 @@ import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
 import com.tom_roush.pdfbox.pdmodel.PDDestinationNameTreeNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import io.github.nath_goa.usugami.core.PageLines
 import io.github.nath_goa.usugami.core.RedactBox
 import io.github.nath_goa.usugami.core.Redaction
 import io.github.nath_goa.usugami.data.PageRendering
 import io.github.nath_goa.usugami.data.PdfInput
 import io.github.nath_goa.usugami.data.PdfPasswordRequired
 import io.github.nath_goa.usugami.data.PdfToolsEngine
+import io.github.nath_goa.usugami.data.Redactor
 import io.github.nath_goa.usugami.ui.PdfToolsViewModel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -1914,6 +1917,50 @@ class RedactionDeviceTest {
     }
 
     /**
+     * A page whose list of annotations holds a number and a name (which aren't annotations; viewers
+     * pass over them, PDFBox's own list of the page's annotations fails on them) is redacted like
+     * any other: the preview draws its filled-in field and its comments, Find text boxes the field's
+     * value and the note's words, and nothing of the field or the note stays in the saved file,
+     * whether the page is boxed or every page is saved as a picture. The red square comment, which
+     * no box covers, is in the picture.
+     */
+    @Test fun aPageWhoseListOfAnnotationsHoldsWhatIsNoAnnotationIsRedactedLikeAnyOther() {
+        val file = withEntriesThatAreNoAnnotations(formPdf(File(context.cacheDir, "damaged-annotations.pdf"), name = "FIELDSECRET"))
+        val source = import(file)
+
+        // The preview: the field's value and the field with no look of its own are text on the page, the comment square is drawn, and no annotation is left.
+        val view = engine.previewView(source)
+        assertTrue("The preview is a copy of its own", view.path != source.path)
+        val viewText = PDDocument.load(view.file).use { doc -> PDFTextStripper().getText(doc) }
+        assertTrue("The preview's page reads \"$viewText\"", viewText.contains("FIELDSECRET") && viewText.contains("Lisbon"))
+        assertTrue("The comment square is in the preview", pixels(render(view.file, 0)).count(::red) > 5000)
+        PDDocument.load(view.file).use { doc -> assertNull(doc.getPage(0).cosObject.getDictionaryObject(COSName.ANNOTS)) }
+
+        // Find text: the field's value over the words themselves, and the note by what it says.
+        val value = engine.findText(source, "FIELDSECRET")
+        assertTrue(value.isNotEmpty() && value.flatten().all { it.page == 0 })
+        val note = engine.findText(source, "Check the date")
+        assertTrue(note.isNotEmpty() && note.flatten().all { it.page == 0 })
+        val boxes = (value + note).flatten()
+
+        for (every in listOf(false, true)) {
+            val name = if (every) "damaged_annotations_every" else "damaged_annotations"
+            val redacted = save(engine.redact(source, boxes, name, view = view, searched = listOf("FIELDSECRET", "Check the date"), everyPage = every).file, "$name.pdf")
+            PDDocument.load(redacted).use { doc ->
+                val leaks = everything(doc).filter { it.contains("FIELDSECRET") || it.contains("Check the date") }
+                assertTrue("Still in the file: $leaks", leaks.isEmpty())
+                assertTrue("The page is a picture", PDFTextStripper().getText(doc).isBlank())
+                assertNull(doc.getPage(0).cosObject.getDictionaryObject(COSName.ANNOTS))
+            }
+            val rawLeaks = rawTexts(redacted).filter { it.contains("FIELDSECRET") || it.contains("Check the date") }
+            assertTrue("Still in the file's bytes: ${rawLeaks.map { it.take(200) }}", rawLeaks.isEmpty())
+            val picture = render(redacted, 0)
+            assertTrue("The comment square no box covers is in the picture", pixels(picture).count(::red) > 5000)
+            for (box in value.flatten()) assertTrue("The field's value is covered", allBlack(picture, box))
+        }
+    }
+
+    /**
      * The field above a widget of the redacted page has no name, type or value of its own: only a
      * tooltip, a name for export, a default value, a rich text value and choices. A Reset button on
      * page 2 lists it. It wasn't taken for a field, and kept all of those in the file.
@@ -2100,6 +2147,115 @@ class RedactionDeviceTest {
         }
         // It still works afterwards.
         assertEquals(4, engine.redact(source, boxes, "after-cancel").pageCount)
+    }
+
+    /** A box drawn by hand over the first SECRET on page [index] of [source]: where Find text boxes it, but with no line of its own. */
+    private fun drawnOver(source: PdfInput, index: Int): RedactBox = engine.findText(source, "SECRET").flatten().first { it.page == index }.copy(down = false)
+
+    /** Page [index] of [file] as shown, drawn a pixel to a pixel of its picture. */
+    private fun shownPage(file: File, index: Int): Bitmap {
+        val shown = PDDocument.load(file).use { doc ->
+            doc.getPage(index).let { if (it.rotation % 180 != 0) it.cropBox.height to it.cropBox.width else it.cropBox.width to it.cropBox.height }
+        }
+        return renderExactly(file, index, shown, Redaction.pixelSize(shown.first, shown.second))
+    }
+
+    /**
+     * "Black out the whole line" for a box nobody gave a direction: on a page whose text runs down
+     * (page 2 is turned), the box is black along the whole line down the page, not across it, and
+     * on an upright page across, as it always was.
+     */
+    @Test fun aHandDrawnBoxOnATurnedPageIsBlackedOutDownItsLine() {
+        val source = import(secrets("hand.pdf"))
+        val onUpright = drawnOver(source, 0)
+        val onTurned = drawnOver(source, 1)
+        val lines = engine.load(source.file, source.password).use { Redactor.lines(it, setOf(0, 1)) {} }
+        assertEquals(setOf(0, 1), lines.keys)
+        val down = onTurned.copy(top = 0f, bottom = 1f)
+        val across = onUpright.copy(left = 0f, right = 1f)
+        // What the box becomes comes from the lines of its page, the same wherever the box came from.
+        assertEquals(listOf(down), Redaction.wholeLines(onTurned, lines[1]))
+        assertEquals(listOf(across), Redaction.wholeLines(onUpright, lines[0]))
+        assertEquals("Nothing runs down page 1", 0, lines.getValue(0).under(onUpright) and PageLines.DOWN)
+        // Before, such a box was only stretched across the turned page's columns.
+        assertEquals(listOf(onTurned.copy(left = 0f, right = 1f)), Redaction.wholeLines(onTurned, null))
+
+        val result = engine.redact(source, Redaction.saved(listOf(onUpright, onTurned), wholeLines = true, lines = lines), "hand_lines")
+        val file = save(result.file, "hand_lines.pdf")
+        val turned = shownPage(file, 1)
+        assertTrue("The turned page is black along the whole line down it", allBlack(turned, down))
+        assertFalse("and not across it", allBlack(turned, onTurned.copy(left = 0f, right = 1f)))
+        val beside = turned.getPixel((0.1f * turned.width).toInt(), ((onTurned.top + onTurned.bottom) / 2 * turned.height).toInt())
+        assertTrue("A column beside it shows the page: ${Integer.toHexString(beside)}", Color.red(beside) > 200 && Color.green(beside) > 200)
+        val upright = shownPage(file, 0)
+        assertTrue(allBlack(upright, across))
+        assertFalse("not down the upright page", allBlack(upright, onUpright.copy(top = 0f, bottom = 1f)))
+        // The turned page has the word once, so nothing red is left there (page 1 has it in other places too).
+        assertEquals("Red pixels left on page 2", 0, pixels(render(file, 1, 2f)).count(::red))
+    }
+
+    /**
+     * A PDF restored with the switch on and a box on a page not read yet: Redact waits for that page's
+     * lines (nothing is saved on a guess), saves the line down the page once they are read, and the lines
+     * go with the PDF: another PDF has the lines of its own pages, only those with a box.
+     */
+    @Test fun wholeLinesWaitForThePagesLinesAndGoWithThePdf() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = context.applicationContext as Application
+        fun <T> onMain(block: () -> T): T {
+            var out: Any? = null
+            instrumentation.runOnMainSync { out = block() }
+            @Suppress("UNCHECKED_CAST")
+            return out as T
+        }
+        fun waitUntil(what: String, condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + 60_000
+            while (!condition()) {
+                assertTrue("Timed out waiting for $what", System.currentTimeMillis() < deadline)
+                Thread.sleep(50)
+            }
+        }
+        val input = import(secrets("waiting.pdf"))
+        val hand = drawnOver(input, 1)
+        val handle = SavedStateHandle(mapOf("pdf_inputs" to arrayListOf(input), "redact_boxes" to Redaction.pack(listOf(hand)), "redact_whole_lines" to true))
+        // Made and asked to Redact in one turn of the main thread: no time for the lines to be read in between.
+        var early: Triple<Boolean, Boolean, Boolean>? = null
+        val vm = onMain {
+            PdfToolsViewModel(app, handle).also {
+                it.runRedact("too_early")
+                early = Triple(it.finding.value, it.processing.value, it.result.value == null)
+            }
+        }
+        try {
+            assertEquals("Lines wanted, Redact doing nothing yet", Triple(true, false, true), early)
+            waitUntil("the lines to be read") { !vm.finding.value }
+            assertEquals(setOf(1), vm.redactLines.value.keys)
+            assertEquals(PageLines.DOWN, vm.redactLines.value.getValue(1).under(hand) and PageLines.DOWN)
+            onMain { vm.runRedact("hand_waited") }
+            waitUntil("the PDF to be redacted") { vm.result.value != null }
+            val saved = vm.result.value!!.single().file
+            assertTrue("Black down the whole line", allBlack(shownPage(saved, 1), hand.copy(top = 0f, bottom = 1f)))
+
+            // Another PDF: nothing of the first one's lines, and only its own page with a box is read.
+            onMain { vm.reset() }
+            // Its cleanup empties the folder the next PDF is made in.
+            runBlocking { vm.awaitFileWork() }
+            assertTrue("The lines went with the PDF", vm.redactLines.value.isEmpty() && !vm.finding.value)
+            val picked = File(context.cacheDir, "output/test-picked").apply { mkdirs() }
+            val second = secrets("second.pdf").copyTo(File(picked, "second.pdf"), overwrite = true)
+            onMain { vm.addPdfs(listOf(FileProvider.getUriForFile(context, "${context.packageName}.files", second)), replace = false) }
+            waitUntil("the second PDF to be added") { !vm.importing.value && vm.inputs.value.isNotEmpty() }
+            val other = drawnOver(vm.inputs.value.single(), 0)
+            onMain {
+                vm.setRedactWholeLines(true)
+                vm.addRedactBox(other)
+            }
+            waitUntil("the second PDF's lines") { !vm.finding.value }
+            assertEquals(setOf(0), vm.redactLines.value.keys)
+        } finally {
+            instrumentation.runOnMainSync { vm.reset() }
+            runBlocking { vm.awaitFileWork() }
+        }
     }
 
     /**

@@ -347,6 +347,59 @@ class FontReorderingTest {
         assertEquals("Most contours of a glyph made of parts", 256, u16(maxp, 12))
     }
 
+    @Test fun aPinnedCodeKeepsItsNumberAndTheOthersAreNumberedAroundIt() {
+        // Four letters, the one at code 3 pinned (code 32 in a real font). Whatever order the others
+        // were first used in, A stays 3 and the others take 1, 2 and 4 by their records.
+        val plain = mapOf('Ö' to o, 'x' to x, 'A' to a, 'Ä' to Letter(simple(0x44, intArrayOf(10, 0, 400, 800)), 600, 11))
+        fun planned(codes: List<Char>, pinned: Int, live: Set<Int> = codes.indices.map { it + 1 }.toSet()): Pair<FontReordering.Plan, ByteArray>? {
+            val font = program(listOf(notdef) + codes.map { plain.getValue(it) }, cmap(1, 0, format0(codes.indices.associate { it + 1 to it + 1 })))
+            val glyphs = FontReordering.read(font)!!
+            val plan = FontReordering.plan(glyphs, live, 256, identity = false, glyphOf = { it }, pinned = pinned) { code -> arrayOf(utf16(codes[code - 1]), width(600)) } ?: return null
+            return plan to FontReordering.write(glyphs, plan)!!
+        }
+        val (one, oneWritten) = planned(listOf('Ö', 'x', 'A', 'Ä'), pinned = 3)!!
+        val (two, twoWritten) = planned(listOf('x', 'Ä', 'A', 'Ö'), pinned = 3)!!
+        assertArrayEquals("The same bytes, whatever the order of the others", oneWritten, twoWritten)
+        assertEquals("A keeps its number", 3, one.codes[3])
+        assertEquals("The others by their records: x (0078), Ä (00C4), Ö (00D6)", listOf(1, 2, 4), listOf(one.codes[2], one.codes[4], one.codes[1]))
+        assertEquals(listOf(1, 2, 4), listOf(two.codes[1], two.codes[2], two.codes[4]))
+        assertEquals("Glyph 0 and a glyph for each code: nothing is left empty", 5, one.order.size)
+        // Without a pinned code the same fonts are numbered by their records alone.
+        val plan = FontReordering.plan(FontReordering.read(program(listOf(notdef, o, x, a, plain.getValue('Ä')), cmap(1, 0, format0(mapOf(1 to 1, 2 to 2, 3 to 3, 4 to 4)))))!!, setOf(1, 2, 3, 4), 256, identity = false, glyphOf = { it }) { code -> arrayOf(utf16("ÖxAÄ"[code - 1]), width(600)) }!!
+        assertEquals("A, x, Ä, Ö by their records", listOf(4, 2, 1, 3), (1..4).map { plan.codes[it] })
+        // Too few others to fill the numbers below the pinned code: none.
+        assertNull(planned(listOf('Ö', 'x', 'A', 'Ä'), pinned = 4, live = setOf(3, 4)))
+        // A pinned letter that is not live, or code 0: none.
+        assertNull(planned(listOf('Ö', 'x', 'A', 'Ä'), pinned = 3, live = setOf(1, 2, 4)))
+        assertNull(planned(listOf('Ö', 'x', 'A', 'Ä'), pinned = 0))
+        // A pinned letter whose record another code has too: none (the two would be one code).
+        val twin = program(listOf(notdef, a, a, x), cmap(1, 0, format0(mapOf(1 to 1, 2 to 2, 3 to 3))))
+        assertNull(FontReordering.plan(FontReordering.read(twin)!!, setOf(1, 2, 3), 256, identity = false, glyphOf = { it }, pinned = 2) { code -> arrayOf(utf16(if (code == 3) 'x' else 'A'), width(600)) })
+    }
+
+    @Test fun theBoxOfAProgramsGlyphsAndTheEdgesOfAFontBoxItReaches() {
+        // 1000 units to the em: the glyphs' box is the extremes of their headers, the empty glyph none.
+        val head = ByteArray(54).also { it[1] = 1; it[18] = 0x03; it[19] = 0xE8.toByte() }
+        val mac = cmap(1, 0, format0(mapOf(1 to 1, 2 to 2)))
+        val both = FontReordering.read(program(listOf(notdef, secret, x), mac, more = mapOf("head" to head)))!!
+        assertEquals(1000, both.unitsPerEm)
+        assertArrayEquals(intArrayOf(-900, -900, 2000, 2000), both.box())
+        val without = FontReordering.read(program(listOf(notdef, x), mac, more = mapOf("head" to head)))!!
+        assertArrayEquals(intArrayOf(10, 0, 400, 700), without.box())
+        assertNull("No glyph has an outline", FontReordering.read(program(listOf(Letter(ByteArray(0), 500, 0)), mac, more = mapOf("head" to head)))!!.box())
+
+        val fontBox = doubleArrayOf(-900.0, -900.0, 2000.0, 2000.0)
+        assertTrue("Every edge is reached by the glyph the writer took the box from", FontReordering.touched(both.box(), 1000, fontBox).all { it })
+        assertEquals("Once that glyph is gone, only the edges of x are not", listOf(false, false, false, false), FontReordering.touched(without.box(), 1000, fontBox).toList())
+        // Writers round the box: a unit of the font's own and a thousandth of the em still count; corners in any order.
+        assertTrue(FontReordering.touched(intArrayOf(-901, -900, 2001, 2000), 1000, doubleArrayOf(2000.0, 2000.0, -900.0, -900.0)).all { it })
+        assertEquals(listOf(true, false, false, false), FontReordering.touched(intArrayOf(10, 5, 5, 5), 1000, doubleArrayOf(10.0, 50.0, 400.0, 700.0)).toList())
+        // In a font of 2048 units to the em, the box is in thousandths of that.
+        assertTrue(FontReordering.touched(intArrayOf(-2048, 0, 4096, 4096), 2048, doubleArrayOf(-1000.0, 0.0, 2000.0, 2000.0)).all { it })
+        assertEquals("Nothing without a box or a size", listOf(false, false, false, false), FontReordering.touched(null, 1000, fontBox).toList())
+        assertEquals(listOf(false, false, false, false), FontReordering.touched(intArrayOf(0, 0, 1, 1), 0, fontBox).toList())
+    }
+
     @Test fun recordsArePlacedByTheirBytesAndCodesWrittenAgain() {
         fun record(vararg fields: String) = fields.map { it.toByteArray() }.toTypedArray()
         assertArrayEquals(
@@ -368,5 +421,19 @@ class FontReorderingTest {
         assertTrue(tag.length == 6 && tag.all { it in 'A'..'Z' })
         assertEquals(tag, FontReordering.tag(byteArrayOf(1, 2, 3)))
         assertFalse(tag == FontReordering.tag(byteArrayOf(1, 2, 4)))
+    }
+
+    @Test fun namesThatRiseAndStayUnderTheCountAreTheOrder() {
+        // gid1 gid2 gid3 gid4 for four codes: the names are the first use itself.
+        assertTrue(FontReordering.ordinal(listOf(1, 2, 3, 4), most = 5))
+        // Gaps are still the order (a number is used once, in rising order), as long as all stay under the count.
+        assertTrue(FontReordering.ordinal(listOf(1, 3, 5), most = 5))
+        // One emoji whose glyph number lies far above the count is not.
+        assertFalse(FontReordering.ordinal(listOf(381), most = 2))
+        assertFalse(FontReordering.ordinal(listOf(381, 883, 168, 182), most = 5))
+        // Not rising: the names don't say the order.
+        assertFalse(FontReordering.ordinal(listOf(2, 1, 3), most = 5))
+        assertFalse(FontReordering.ordinal(listOf(1, 1), most = 5))
+        assertFalse(FontReordering.ordinal(emptyList(), most = 5))
     }
 }
