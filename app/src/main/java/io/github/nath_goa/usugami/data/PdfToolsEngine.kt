@@ -452,7 +452,18 @@ class PdfToolsEngine(private val context: Context) {
         if (dest.documentCatalog.structureTreeRoot == null && source.documentCatalog.structureTreeRoot != null) {
             for (page in dest.pages) PageAnnotations.dropUnreadable(page)
         }
-        CjkFormFonts.append(merger, dest, source)
+        // Joining goes over the fields of the forms, to join them or, when a form asks viewers to
+        // draw its fields, to draw them, and PDFBox fails for the whole PDF on one it can't read (its
+        // /Kids is not a list, say): the one in [source] is left out of its form, the one in [dest]
+        // while the two are joined. PDFBox also asks each field of [dest] for its name, and fails
+        // on one that has none: such a field of [dest] is out of its form while the two are joined too.
+        source.documentCatalog.getAcroForm(null)?.let { PageAnnotations.dropUnreadableFields(it) }
+        val putBack = dest.documentCatalog.getAcroForm(null)?.let { PageAnnotations.dropUnreadableFields(it, nameless = true) }
+        try {
+            CjkFormFonts.append(merger, dest, source)
+        } finally {
+            putBack?.invoke()
+        }
         if (!starts && !opened) catalog.removeItem(COSName.OPEN_ACTION)
     }
 
@@ -904,12 +915,21 @@ class PdfToolsEngine(private val context: Context) {
 
     /**
      * Redacts [input]: each page with [boxes] becomes a picture of itself with the boxes solid
-     * black, and what else could leak the hidden content is removed (see [Redactor]). [view] is its
-     * [previewView], if already made. [searched] is what Find text looked for in it: the form
-     * fields that hold it go, though no page shows them (see [Redactor.redact]). With [everyPage]
-     * the pages without boxes become pictures too. [fontsTell] is
-     * called once the PDF is made when a font of it numbers its letters in the order the document
-     * first showed them, with how many do: that order still tells something of the redacted pages.
+     * black, and what else could leak the hidden content is removed (see [Redactor]). The boxes are
+     * drawn as they are given: with "Black out the whole line" the screen has already stretched each
+     * along its line, a box on writing that runs down the page from the top edge to the bottom one
+     * (see [io.github.nath_goa.usugami.core.Redaction.wholeLines]). The letters only those pages
+     * showed, in the fonts they share with pages that stay, go from those fonts: a font that numbers
+     * its letters in the order the document first used them is numbered again, so that the order
+     * tells nothing of the redacted pages. [view] is its [previewView], if already made. [searched]
+     * is what Find text looked for in it: the form fields that hold it go, though no page shows them
+     * (see [Redactor.redact]). Pages that would keep some of the hidden content out of sight become
+     * pictures too, and with [everyPage] every page does. [fontsTell] is called once the PDF is made
+     * when a font that stays still holds traces of the redacted pages, with how many fonts do: one
+     * that couldn't be numbered again beyond doubt and so stays as it was, one that copies a letter
+     * out as the text of a group of letters a redacted page typed first, one whose box still says
+     * how big a letter only a redacted page showed was, or one of the several subsets LibreOffice
+     * wrote a face as (split by first use) where a redacted page may have shaped the split.
      */
     fun redact(
         input: PdfInput,

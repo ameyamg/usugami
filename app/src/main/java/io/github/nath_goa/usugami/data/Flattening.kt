@@ -54,7 +54,11 @@ internal object Flattening {
         // Without PDFBox's fix-ups, which would redraw every field at once and give up on the
         // first it can't draw; the fields are redrawn one at a time below instead.
         val form: PDAcroForm? = catalog.getAcroForm(null)
-        val fields: List<PDField> = form?.fieldTree?.toList().orEmpty()
+        // A field PDFBox can't read (its /Kids is not a list, say) fails each of its readers of the
+        // form, flattening it too: it is taken out of the form, and its widget, which stays on its
+        // page, is baked there with the other annotations no field owns.
+        if (form != null) PageAnnotations.dropUnreadableFields(form)
+        val fields: List<PDField> = form?.let(PageAnnotations::fieldsOf).orEmpty()
         val hasXfa = form?.hasXFA() == true
         // A dynamic XFA form draws the pages itself; its AcroForm part, if it has one, is a stand-in.
         val dynamicXfa = hasXfa && (catalog.cosObject.getBoolean(NEEDS_RENDERING, false) || fields.isEmpty())
@@ -86,6 +90,15 @@ internal object Flattening {
                 // on a list that holds an entry that isn't one (a number, say), which viewers pass over:
                 // such an entry, which has nothing to draw, is taken out.
                 for (page in doc.pages) PageAnnotations.dropUnreadable(page)
+                // A widget with a look that can't be placed on its page (its rectangle, or the look's box
+                // or matrix, is damaged) fails PDFBox's flatten as well, where nothing of it can be
+                // drawn: it is taken off its page, as every widget of the fields flattened is.
+                val unplaceable = identitySet()
+                for (field in fields) {
+                    if (field !is PDTerminalField || field.cosObject in keep) continue
+                    for (widget in field.widgets) if (unplaced(widget)) unplaceable += widget.cosObject
+                }
+                takeOff(doc, unplaceable)
                 // When a widget of the fields it flattens doesn't say which page it is on (its /P,
                 // which is optional), PDFBox flattens every widget on every page, the kept fields'
                 // too: they are off their pages meanwhile.
@@ -129,7 +142,7 @@ internal object Flattening {
         val undrawn = ArrayList<PDTerminalField>()
         for (field in fields) {
             if (field !is PDTerminalField) continue
-            if (!all && field.widgets.all { it.normalAppearanceStream != null }) continue
+            if (!all && field.widgets.all { PageAnnotations.lookOf(it) != null }) continue
             check()
             // PDFBox redraws a widget's appearance in place, its background and border first, and
             // leaves it like that when it then can't draw the value: what it had is put back.
@@ -161,7 +174,7 @@ internal object Flattening {
      * puts the value back; null when the value is the text shown.
      */
     private fun showChoiceText(field: PDComboBox): (() -> Unit)? {
-        val value = field.value.firstOrNull() ?: return null
+        val value = valuesOf(field).firstOrNull() ?: return null
         val shown = shownChoice(field, value)
         if (shown == value) return null
         val cos = field.cosObject
@@ -190,14 +203,17 @@ internal object Flattening {
 
     private fun hasValue(field: PDTerminalField) = when (field) {
         is PDTextField -> field.value.isNotEmpty()
-        is PDChoice -> field.value.isNotEmpty()
+        is PDChoice -> valuesOf(field).isNotEmpty()
         else -> false
     }
+
+    /** What [field] holds as its value, none where PDFBox can't read it (a /V that is a list holding anything but text makes its reader fail for the whole PDF). */
+    private fun valuesOf(field: PDChoice): List<String> = try { field.value } catch (_: RuntimeException) { emptyList() }
 
     private fun shown(annotation: PDAnnotation) = !annotation.isHidden && !annotation.isNoView
 
     private fun drawable(widget: PDAnnotationWidget) =
-        widget.normalAppearanceStream?.bBox?.let { it.width > 0f && it.height > 0f } == true
+        PageAnnotations.lookOf(widget)?.let(PageAnnotations::boxOf)?.let { it.width > 0f && it.height > 0f } == true
 
     private fun identitySet(): MutableSet<COSDictionary> = Collections.newSetFromMap(IdentityHashMap())
 
@@ -293,14 +309,14 @@ internal object Flattening {
         val annotations = PageAnnotations.of(page)
         val under = annotations.filter { annotation ->
             annotation !is PDAnnotationLink && annotation !is PDAnnotationPopup && shown(annotation) &&
-                annotation.rectangle?.let { rect -> areas.any { overlaps(rect, it) } } == true
+                PageAnnotations.rectangleOf(annotation)?.let { rect -> areas.any { overlaps(rect, it) } } == true
         }
         if (under.isEmpty()) return
         check()
         // The field each widget belongs to: it is drawn as the preview draws it, then taken off it.
         val form = doc.documentCatalog.getAcroForm(null)
         val owners = IdentityHashMap<COSDictionary, PDTerminalField>()
-        form?.fieldTree?.forEach { field -> if (field is PDTerminalField) field.widgets.forEach { owners[it.cosObject] = field } }
+        if (form != null) for (field in PageAnnotations.fieldsOf(form)) if (field is PDTerminalField) field.widgets.forEach { owners[it.cosObject] = field }
         val seen = identitySet()
         val fields = under.mapNotNull { owners[it.cosObject] }.filter { seen.add(it.cosObject) }
         val undrawn = identitySet()
@@ -351,9 +367,14 @@ internal object Flattening {
         return floatArrayOf(xs.min(), ys.min(), xs.max(), ys.max())
     }
 
-    /** What [annotation] looks like; made by PDFBox for the kinds it can draw when the PDF has none. */
+    /**
+     * What [annotation] looks like; made by PDFBox for the kinds it can draw when the PDF has none.
+     * Null when it has none to draw: no look, one without room, or one that can't be placed on the
+     * page because the annotation's rectangle or the look's box or matrix can't be read (see
+     * [placement]): such an annotation alone is passed over, and costs the page no other.
+     */
     internal fun appearanceOf(doc: PDDocument, annotation: PDAnnotation): PDAppearanceStream? {
-        var appearance = annotation.normalAppearanceStream
+        var appearance = PageAnnotations.lookOf(annotation)
         if (appearance == null) {
             val form = doc.documentCatalog.getAcroForm(null)
             val note = annotation.subtype == PDAnnotationMarkup.SUB_TYPE_FREETEXT
@@ -376,22 +397,53 @@ internal object Flattening {
                 if (asked) form?.needAppearances = true
                 if (unwritable) annotation.cosObject.setItem(COSName.CONTENTS, says)
             }
-            appearance = annotation.normalAppearanceStream
+            appearance = PageAnnotations.lookOf(annotation)
         }
-        val box = appearance?.bBox ?: return null
-        if (annotation.rectangle == null || box.width <= 0f || box.height <= 0f) return null
-        return appearance
+        return appearance?.takeIf { placement(annotation, it) != null }
     }
 
-    internal fun draw(content: PDPageContentStream, annotation: PDAnnotation, appearance: PDAppearanceStream) {
-        val rect = annotation.rectangle
-        val box = appearance.bBox
-        val form = appearance.matrix
+    /**
+     * The a, b, c, d, e, f to concatenate before drawing [look], [annotation]'s appearance, so that
+     * it fills the annotation's rectangle (see [AppearancePlacement]); null when it can't be drawn
+     * there: the annotation has no rectangle PDFBox can read, the look's box can't be read or has no
+     * width or height, or its matrix or the numbers of any of them make the placement no number.
+     */
+    private fun placement(annotation: PDAnnotation, look: PDAppearanceStream): FloatArray? {
+        val rect = PageAnnotations.rectangleOf(annotation) ?: return null
+        val box = PageAnnotations.boxOf(look) ?: return null
+        if (box.width <= 0f || box.height <= 0f) return null
+        val form = try { look.matrix } catch (_: RuntimeException) { return null }
         val m = AppearancePlacement.matrix(
             floatArrayOf(rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY),
             floatArrayOf(box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY),
             floatArrayOf(form.scaleX, form.shearY, form.shearX, form.scaleY, form.translateX, form.translateY),
         )
+        return m.takeIf { numbers -> numbers.all { it.isFinite() } }
+    }
+
+    /**
+     * Whether [widget] has a look PDFBox can't fit to its rectangle when it flattens the widget's
+     * field, and fails for the whole PDF: a look [placement] can't place, or one whose box has no
+     * width or height once the look's matrix has turned it (PDFBox divides by them). Such a look
+     * shows nothing in a viewer either.
+     */
+    private fun unplaced(widget: PDAnnotationWidget): Boolean {
+        val look = PageAnnotations.lookOf(widget) ?: return false
+        if (placement(widget, look) == null) return true
+        val box = PageAnnotations.boxOf(look) ?: return true
+        val form = try { look.matrix } catch (_: RuntimeException) { return true }
+        val corners = listOf(box.lowerLeftX to box.lowerLeftY, box.upperRightX to box.lowerLeftY, box.lowerLeftX to box.upperRightY, box.upperRightX to box.upperRightY)
+        val xs = corners.map { (x, y) -> form.scaleX * x + form.shearX * y + form.translateX }
+        val ys = corners.map { (x, y) -> form.shearY * x + form.scaleY * y + form.translateY }
+        val width = xs.max() - xs.min()
+        val height = ys.max() - ys.min()
+        return !(width.isFinite() && width > 0f && height.isFinite() && height > 0f)
+    }
+
+    /** Draws [appearance], what [appearanceOf] gave for [annotation], into [content] where the annotation is. */
+    internal fun draw(content: PDPageContentStream, annotation: PDAnnotation, appearance: PDAppearanceStream) {
+        // Before anything is written: what can't be placed is left out, not half drawn.
+        val m = placement(annotation, appearance) ?: return
         content.saveGraphicsState()
         // A comment's own opacity (/CA) applies to its whole appearance.
         val opacity = annotation.cosObject.getFloat(COSName.CA, 1f)

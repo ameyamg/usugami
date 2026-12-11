@@ -48,8 +48,10 @@ import java.util.IdentityHashMap
  * FontCleanup: fonts forget the letters only the pages that go showed (their /ToUnicode map, their
  * widths and names, their glyphs where a code leads to its glyph beyond doubt), while every page
  * that stays looks and copies out as before; fonts not fully understood, and the fonts a page that
- * stays and can't be read can reach, are left whole. The PDFs are made here with PDFBox, but for
- * libreoffice-letter.pdf (LibreOffice Writer's own: page 1 says 山田太郎 様, page 2 太郎).
+ * stays and can't be read can reach, are left whole. The PDFs are made here with PDFBox, but for the
+ * assets: libreoffice-letter.pdf (LibreOffice Writer's own: page 1 says 山田太郎 様, page 2 太郎), the two
+ * libreoffice-emoji PDFs (LibreOffice for Windows 26.8.3's own, with Noto Color Emoji), and the five
+ * split-subsets PDFs (written by a script: two or three subsets of one face, no font program).
  */
 class FontCleanupDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -680,7 +682,8 @@ class FontCleanupDeviceTest {
         // by first use. Page 1 (that goes) shows other emoji in the two versions, so the codes of the
         // pages that stay differ too; numbered again by what each code stands for, and the procedures
         // naming their pictures by what the pictures are, the two come out the same, down to the font's
-        // name tag.
+        // name tag. The two documents are LibreOffice's own (LibreOffice for Windows 26.8.3, with the Noto
+        // Color Emoji font), not made here.
         fun asset(name: String) = File(dir, name).also { file -> instrumentation.context.assets.open(name).use { input -> file.outputStream().use(input::copyTo) } }
         val one = asset("libreoffice-emoji-v1.pdf")
         val two = asset("libreoffice-emoji-v2.pdf")
@@ -700,6 +703,32 @@ class FontCleanupDeviceTest {
         val (again, againTelling) = forgetCounting(first, "emoji-v1-again.pdf", going = setOf(0), renumber = true)
         assertEquals(0, againTelling)
         assertEquals(fonts, typeThree(again))
+    }
+
+    @Test fun aFaceLibreOfficeSplitAt255LettersIsCountedWhereAPageThatGoesMayHaveShapedTheSplit() {
+        // LibreOffice numbers the letters of a face 1 to 255 by first use over the whole PDF, then begins another subset
+        // (another font, the same name after its tag). Where a page that goes showed letters of the first subset, the letters
+        // of the pages that stay are split between the two as that page decided, and nothing here can move a letter from one
+        // to the other: the fonts of such a face are counted. The four PDFs are made by a script (two subsets, AAAAAA+Test and
+        // BBBBBB+Test, three pages, no font program), not by LibreOffice. A font with no program can't be numbered again, so
+        // where the first subset's codes start above 1 it is counted for that alone (the 1 that is there without the split).
+        fun told(name: String, going: Int) = forgetCounting(File(dir, name).also { file -> instrumentation.context.assets.open(name).use { input -> file.outputStream().use(input::copyTo) } }, "$going-$name", going = setOf(going), renumber = true).second
+        assertEquals("Page 1 alone showed letters of the first subset the pages that stay don't: both subsets are counted", 2, told("split-subsets-lost.pdf", 0))
+        assertEquals("The last page goes: it cannot have shaped a subset that was full before it", 0, told("split-subsets-lost.pdf", 2))
+        assertEquals("Page 1 showed letters the pages that stay show later, in the other order: counted", 2, told("split-subsets-order.pdf", 0))
+        assertEquals(0, told("split-subsets-order.pdf", 2))
+        assertEquals("The page that goes shows letters of the last subset only: the first one was full without it", 1, told("split-subsets-last.pdf", 1))
+        assertEquals("Two subsets that are not full are another maker's split: nothing added", 1, told("split-subsets-ordinary.pdf", 0))
+    }
+
+    @Test fun twoFullSubsetsThatBeginOnTheSamePageAreJudgedInTheOrderTheyWereBegunInEveryTime() {
+        // Page 2 goes and shows more than 255 different letters, so the first two subsets are both full and both begin on
+        // it; the second one ends on page 3, and every subset is shown by a page that stays. The three are counted. The
+        // subsets of a face come out of a set in no order to rely on, so the same PDF is read again and again: where the
+        // order of the two that begin on one page decided the answer, it gave 2 on some runs and 3 on the others.
+        val source = File(dir, "split-subsets-tied.pdf").also { file -> instrumentation.context.assets.open("split-subsets-tied.pdf").use { input -> file.outputStream().use(input::copyTo) } }
+        val told = (1..15).map { forgetCounting(source, "tied-$it.pdf", going = setOf(1), renumber = true).second }
+        assertEquals("Counted the same on every run, all three subsets", List(15) { 3 }, told)
     }
 
     @Test fun aCodeAPageThatStaysShowsOnlyInATextReplacementIsCountedThoughTheFontIsNumberedAgain() {

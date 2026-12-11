@@ -132,13 +132,47 @@ internal object CjkFormFonts {
     }
 
     /**
+     * Whether PDFBox, redrawing all of [form]'s fields, would fail on one: a field it can't read, or
+     * one with a widget whose rectangle or look's box it can't read (see [PageAnnotations.readable]);
+     * either stops it for the whole PDF.
+     */
+    private fun unreadableWidgets(form: PDAcroForm): Boolean = try {
+        form.fieldTree.any { field -> field is PDTerminalField && field.widgets.any { !PageAnnotations.readable(it) } }
+    } catch (_: RuntimeException) {
+        true
+    }
+
+    /**
+     * Whether PDFBox fails drawing [form]'s fields again, as it does for the whole PDF when it joins
+     * one that asks viewers to draw its fields, on a part of a field that is not what it should be
+     * (an alignment that is a name, a value that is a list of names, a list of choices that holds
+     * numbers, a check box with an empty /AP). It is found out by drawing them: PDFBox then draws
+     * them a second time as it joins, with the same result. A failure of the kind PDFBox's own
+     * joining goes on after (an IOException, an IllegalArgumentException) is none here either.
+     */
+    private fun redrawFails(form: PDAcroForm): Boolean = try {
+        form.refreshAppearances()
+        false
+    } catch (_: IOException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
+    } catch (_: RuntimeException) {
+        true
+    }
+
+    /**
      * Stops [doc]'s form asking for its fields to be redrawn (NeedAppearances), if PDFBox, which
      * redraws them all when asked, would draw with one: a field's, or, in a form that lists no
-     * fields, a widget's on a page, of which PDFBox then makes the fields. Returns whether it did ask.
+     * fields, a widget's on a page, of which PDFBox then makes the fields; or would fail on a
+     * widget it can't read (see [unreadableWidgets]), and, where [joining] (PDFBox is about to
+     * redraw the fields to join the PDF), on any other part of a field (see [redrawFails]).
+     * Returns whether it did ask.
      */
-    fun silence(doc: PDDocument): Boolean {
+    fun silence(doc: PDDocument, joining: Boolean = false): Boolean {
         val form = doc.documentCatalog.getAcroForm(null) ?: return false
-        if (!form.needAppearances || !(within(form) || widgetsWithin(doc, form))) return false
+        if (!form.needAppearances) return false
+        if (!(within(form) || widgetsWithin(doc, form) || unreadableWidgets(form) || joining && redrawFails(form))) return false
         form.needAppearances = false
         return true
     }
@@ -146,12 +180,12 @@ internal object CjkFormFonts {
     /**
      * Joins [source] onto [dest] as [merger] does. PDFBox redraws the fields of a form that asks
      * viewers to draw them (NeedAppearances) whenever a PDF is joined, [dest]'s form too: it
-     * doesn't here when it would draw with one of these fonts, and the joined PDF's form then
-     * still asks.
+     * doesn't here when it would draw with one of these fonts or fail on a field, and the joined
+     * PDF's form then still asks.
      */
     fun append(merger: PDFMergerUtility, dest: PDDocument, source: PDDocument) {
-        val destAsked = silence(dest)
-        val sourceAsked = silence(source)
+        val destAsked = silence(dest, joining = true)
+        val sourceAsked = silence(source, joining = true)
         merger.appendDocument(dest, source)
         if (destAsked || sourceAsked) dest.documentCatalog.getAcroForm(null)?.needAppearances = true
     }

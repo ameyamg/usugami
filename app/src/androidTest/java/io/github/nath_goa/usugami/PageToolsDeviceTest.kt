@@ -43,7 +43,9 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.P
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDAcroForm
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDChoice
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDComboBox
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDListBox
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDXFAResource
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import io.github.nath_goa.usugami.data.Flattening
@@ -2056,6 +2058,150 @@ class PageToolsDeviceTest {
         PDDocument.load(result).use { doc ->
             assertEquals("The link stays", 1, doc.getPage(1).annotations.size)
             assertTrue("The tags came along", doc.documentCatalog.structureTreeRoot != null)
+        }
+    }
+
+    /**
+     * Damaged annotations (see [withDamagedAnnotations]) cost Flatten PDF only themselves, where PDFBox
+     * failed for the whole PDF: the field whose rectangle is a number, the ticked box whose look has no
+     * box and the comment whose rectangle is a name have nothing to bake and go, while the field with
+     * no look of its own and the field whose list of kids is a number (it has a look) are part of the
+     * page, and only the link stays.
+     */
+    @Test fun flattenPassesOverTheDamagedAnnotationsAndBakesTheOthers() {
+        val source = import(withDamagedAnnotations(formPdf(made("damaged_parts.pdf"), name = "FIELDSECRET")))
+        val flat = save(engine.flatten(source, "damaged_parts_flattened").file.file, "damaged_parts_flattened.pdf")
+        val content = text(flat)
+        assertTrue("The field with no look and the field whose kids are a number are part of the page: $content", content.contains("Lisbon") && content.contains("KIDSSECRET"))
+        assertFalse("The field with no rectangle is passed over: $content", content.contains("FIELDSECRET"))
+        PDDocument.load(flat).use { doc ->
+            assertTrue("Only the link stays", doc.getPage(0).annotations.single() is PDAnnotationLink)
+            val form = doc.documentCatalog.acroForm
+            assertTrue("No fields left", form == null || form.fields.isEmpty())
+        }
+        val bitmap = render(flat, 0)
+        assertTrue("The comment with no rectangle isn't drawn", count(bitmap, 360, 410, 490, 490, ::red) < 50)
+        assertTrue("The ticked box with no look box isn't drawn", count(bitmap, 72, 520, 86, 534, ::blue) < 5)
+    }
+
+    /**
+     * A drop-down list and a list box whose value is a list of names, not of text, cost Flatten PDF only
+     * themselves, where PDFBox failed for the whole PDF as it read the value: the text field and the
+     * ticked box of the same form are baked as before.
+     */
+    @Test fun aChoiceFieldWhoseValueIsAListOfNamesCostsFlattenOnlyItself() {
+        val file = formPdf(made("odd_choices.pdf"))
+        PDDocument.load(file).use { doc ->
+            val form = doc.documentCatalog.acroForm
+            val page = doc.getPage(0)
+            for ((index, field) in listOf<PDChoice>(PDComboBox(form), PDListBox(form)).withIndex()) {
+                field.partialName = "choice$index"
+                field.options = listOf("a", "b")
+                val widget = field.widgets.single()
+                widget.rectangle = PDRectangle(72f, 440f - 40f * index, 150f, 20f)
+                widget.page = page
+                page.annotations = page.annotations + widget
+                form.fields.add(field)
+                field.cosObject.setItem(COSName.V, array(name("x")))
+            }
+            doc.save(file)
+        }
+        val flat = save(engine.flatten(import(file), "odd_choices_flattened").file.file, "odd_choices_flattened.pdf")
+        assertTrue("The text field is baked: ${text(flat)}", text(flat).contains("Jane Doe") && text(flat).contains("Lisbon"))
+        PDDocument.load(flat).use { doc ->
+            val form = doc.documentCatalog.acroForm
+            assertTrue("No fields left", form == null || form.fields.isEmpty())
+        }
+    }
+
+    /** The dictionaries of the form's own list of fields, read as they are: PDFBox's own readers fail on a field it can't read. */
+    private fun listedFields(doc: PDDocument): List<COSDictionary> {
+        val fields = (doc.documentCatalog.cosObject.getDictionaryObject(COSName.ACRO_FORM) as? COSDictionary)?.getDictionaryObject(COSName.FIELDS) as? COSArray ?: return emptyList()
+        return (0 until fields.size()).mapNotNull { fields.getObject(it) as? COSDictionary }
+    }
+
+    /**
+     * A damaged field costs Merge PDF and Reorganize PDF nothing of the other PDFs or pages: a PDF
+     * whose form asks viewers to draw its fields (NeedAppearances) and holds a field whose rectangle
+     * is a number and one whose list of kids is a number joins a PDF with a form of its own, whichever
+     * comes first, where PDFBox failed for the whole PDF, and, as the main PDF in Reorganize, keeps
+     * the field it can't read in its form.
+     */
+    @Test fun aDamagedFieldCostsMergeAndReorganizeNothingOfTheOtherPdfs() {
+        val damagedFile = withDamagedAnnotations(formPdf(made("damaged_join.pdf"), name = "FIELDSECRET"))
+        PDDocument.load(damagedFile).use { doc ->
+            (doc.documentCatalog.cosObject.getDictionaryObject(COSName.ACRO_FORM) as COSDictionary).setBoolean(COSName.NEED_APPEARANCES, true)
+            doc.save(damagedFile)
+        }
+        val damaged = import(damagedFile)
+        val clean = import(formPdf(made("clean_join.pdf")))
+        for (damagedFirst in listOf(true, false)) {
+            val joined = save(engine.merge(if (damagedFirst) listOf(damaged, clean) else listOf(clean, damaged), null, "joined").file, "damaged_joined_$damagedFirst.pdf")
+            PDDocument.load(joined).use { doc ->
+                assertEquals(2, doc.numberOfPages)
+                assertTrue("The other PDF's form is in the joined one", listedFields(doc).any { (it.getDictionaryObject(COSName.V) as? COSString)?.string == "Jane Doe" })
+            }
+        }
+        val reorganized = save(engine.reorganize(damaged, listOf(clean), listOf(PdfPageRef(clean.id, 0), PdfPageRef(damaged.id, 0)), "damaged_reorganized").file, "damaged_reorganized.pdf")
+        PDDocument.load(reorganized).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            val names = listedFields(doc).mapNotNull { it.getString(COSName.T) }
+            assertTrue("The main PDF keeps the field PDFBox can't read: $names", "extra" in names && "name" in names)
+        }
+    }
+
+    /** Changes the field [field] of [file]'s form, and has the form ask viewers to draw its fields where [needAppearances]. */
+    private fun withFieldChanged(file: File, field: String, needAppearances: Boolean = false, change: (COSDictionary) -> Unit): File = file.also {
+        PDDocument.load(file).use { doc ->
+            val form = doc.documentCatalog.cosObject.getDictionaryObject(COSName.ACRO_FORM) as COSDictionary
+            if (needAppearances) form.setBoolean(COSName.NEED_APPEARANCES, true)
+            val fields = form.getDictionaryObject(COSName.FIELDS) as COSArray
+            change((0 until fields.size()).map { fields.getObject(it) as COSDictionary }.first { it.getString(COSName.T) == field })
+            doc.save(file)
+        }
+    }
+
+    /**
+     * A form that asks viewers to draw its fields and holds a text field whose alignment is a name and a
+     * check box whose look entry is empty (PDFBox fails for the whole PDF as it draws them, when it joins the
+     * PDF) costs Merge PDF nothing of the other PDF: the fields of both are in the joined PDF, whichever comes first.
+     */
+    @Test fun aFieldPdfBoxCannotDrawCostsMergeNothingOfTheOtherPdf() {
+        val clean = import(formPdf(made("clean_other.pdf")))
+        val undrawable = import(
+            withFieldChanged(withFieldChanged(formPdf(made("undrawable.pdf"), name = "Ann"), "name", needAppearances = true) { it.setItem(COSName.Q, name("x")) }, "agree") { it.setItem(COSName.AP, COSDictionary()) },
+        )
+        for (undrawableFirst in listOf(true, false)) {
+            val joined = save(engine.merge(if (undrawableFirst) listOf(undrawable, clean) else listOf(clean, undrawable), null, "undrawable_joined").file, "undrawable_joined_$undrawableFirst.pdf")
+            PDDocument.load(joined).use { doc ->
+                assertEquals(2, doc.numberOfPages)
+                val values = listedFields(doc).mapNotNull { (it.getDictionaryObject(COSName.V) as? COSString)?.string }
+                assertTrue("The fields of both PDFs are there: $values", "Jane Doe" in values && "Ann" in values)
+            }
+        }
+    }
+
+    /**
+     * A field with no name (PDFBox fails on it as it joins a PDF to a form that has it: the first PDF of a
+     * merge, the main PDF of a reorganize) costs Merge PDF and Reorganize PDF nothing of the other PDF, and
+     * stays in its form.
+     */
+    @Test fun aFieldWithNoNameCostsMergeAndReorganizeNothingOfTheOtherPdf() {
+        val clean = import(formPdf(made("clean_named.pdf")))
+        val unnamed = import(withFieldChanged(formPdf(made("unnamed.pdf"), name = "Bob"), "name") { it.removeItem(COSName.T) })
+        for (unnamedFirst in listOf(true, false)) {
+            val joined = save(engine.merge(if (unnamedFirst) listOf(unnamed, clean) else listOf(clean, unnamed), null, "unnamed_joined").file, "unnamed_joined_$unnamedFirst.pdf")
+            PDDocument.load(joined).use { doc ->
+                assertEquals(2, doc.numberOfPages)
+                val fields = listedFields(doc)
+                assertEquals("The six fields of the two PDFs are there", 6, fields.size)
+                assertEquals("The field with no name keeps none", 1, fields.count { it.getString(COSName.T) == null })
+            }
+        }
+        val reorganized = save(engine.reorganize(unnamed, listOf(clean), listOf(PdfPageRef(clean.id, 0), PdfPageRef(unnamed.id, 0)), "unnamed_reorganized").file, "unnamed_reorganized.pdf")
+        PDDocument.load(reorganized).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            assertEquals("The main PDF keeps its field with no name", 1, listedFields(doc).count { it.getString(COSName.T) == null })
         }
     }
 }

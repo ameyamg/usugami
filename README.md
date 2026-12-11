@@ -96,17 +96,48 @@ the main edition, with Translate PDF and the internet permission. A listing in t
 repository is planned; the builds are
 [reproducible](https://f-droid.org/docs/Reproducible_Builds/) for that.
 
-## What's new in 4.1.0
+## What's new in 4.2.0
 
-**Two new tools: PDF to EPUB and PDF to Word**, in all three editions, under Convert from PDF on
-Home. They make an e-book whose text fits any screen, or a Word document (.docx) you can edit, of
-a PDF: its text in reading order, with headings, lists, tables, bold and italic, the pictures the
-pages show, and a table of contents from its bookmarks or headings. Drawings such as charts,
-colours and the exact fonts aren't carried over, and headers, footers and page numbers repeated on
-the pages are left out; notes under the result say what was. Usugami and Usugami OCR read scanned
-pages with text recognition; in Usugami Lite they go in as pictures. See [PDF to EPUB](#pdf-to-epub),
-[PDF to Word](#pdf-to-word) and *What can't PDF to EPUB and PDF to Word do?* under
+**PDF to EPUB and PDF to Word keep web links.** A PDF's link to a web page, an e-mail address or a
+phone number becomes a real link on the words it covers: a link in the e-book, and a blue,
+underlined hyperlink in the Word document. Links that jump to another place in the PDF stay plain
+text (the bookmarks still make the table of contents), and so do links on pages read with text
+recognition. Usugami never opens a link itself, and asks nothing new of the phone.
+
+**Redact PDF: Black out the whole line** now follows the writing under a box you drew yourself, as
+it did before only for a box from Find text. A box on Chinese, Japanese or Korean set in columns
+is blacked out from the top of the page to the bottom, where before it was stretched across many
+columns and left the rest of its own column readable. A box on both a heading and a column gets
+both bands, and the preview shows exactly what will be saved. Find text no longer takes a raised
+note number for a column.
+
+Redact PDF also numbers again the letters of more kinds of font that number them in the order the
+document first used them, in PDFs from LibreOffice and from apps that draw with cairo (among them
+LibreOffice's emoji pictures and its Type 1 fonts), so the pages you didn't box no longer tell by
+that order which letters a redacted page used first; where it can't, it tells you. And it no longer
+changes how readers built on MuPDF draw the pages that stay. See **How does Redact PDF work?** under
 [Questions and troubleshooting](#questions-and-troubleshooting).
+
+**A damaged comment, stamp or form field** no longer costs a tool the whole PDF. Where one holds a
+value the PDF rules don't allow, Redact PDF no longer refuses the PDF, and Flatten PDF, Pages per
+sheet, the reader's Annotate, Sign PDF, Merge PDF and Reorganize PDF no longer fail: only that one
+is passed over, and the reader and the previews draw all the others. A page whose list of comments
+and form fields also holds something else, as some PDF makers leave there, no longer makes Flatten
+PDF fail or the reader, the previews, Pages per sheet, Annotate and Sign PDF leave them out.
+
+Usugami is now built with newer tools (Kotlin 2.4, the Android Gradle plugin 9.5 and Gradle 9.9),
+and Usugami, the edition with Google's text recognition, uses version 19.0.2 of that library;
+neither changes what the apps do. The [changelog](CHANGELOG.md) lists every change.
+
+4.1.0, two days before, brought **two new tools: PDF to EPUB and PDF to Word**, in all three
+editions, under Convert from PDF on Home. They make an e-book whose text fits any screen, or a Word
+document (.docx) you can edit, of a PDF: its text in reading order, with headings, lists, tables,
+bold and italic, the pictures the pages show, and a table of contents from its bookmarks or
+headings. Drawings such as charts, colours and the exact fonts aren't carried over, and headers,
+footers and page numbers repeated on the pages are left out; notes under the result say what was.
+Usugami and Usugami OCR read scanned pages with text recognition; in Usugami Lite they go in as
+pictures. See [PDF to EPUB](#pdf-to-epub), [PDF to Word](#pdf-to-word) and *What can't PDF to EPUB
+and PDF to Word do?* under [Questions and troubleshooting](#questions-and-troubleshooting).
 
 **Redact PDF leaves less behind.** A page with a box was already saved as a picture, so its text
 was gone from the page. What the rest of the file still said of it goes too now:
@@ -701,8 +732,11 @@ old "PDFer".
   boxes look and copy out exactly as before, unless they keep part of what a box hides out of sight
   or you turn on **Save every page as a picture**.
 - **Black out the whole line** stretches every box along its line to the edges of the page, so the
-  size of a box can't give the hidden words away; **Save every page as a picture** turns the pages
-  without boxes into pictures too (their text can't be selected then, and the file is bigger).
+  length of a box can't give the hidden words away (not in a scan of writing in columns, where
+  Usugami can't tell which way it runs). It stays as thick as you drew it, so a box lower than its
+  line leaves the part of the line above or below it readable. **Save every page as a picture**
+  turns the pages without boxes into pictures too (their text can't be selected then, and the file
+  is bigger).
 - Also removes what could give the hidden text away elsewhere in the file: the title, author and
   other document details, bookmarks, accessibility tags, attached files, scripts the PDF runs by
   itself, the comments and form fields of the redacted pages, the names of layers and of the
@@ -1358,26 +1392,38 @@ text of the rest of that page (it is still there to read, as a picture).
   outlines (the CFF format) that aren't of the shape cairo writes, for Type 3 fonts other than
   those emoji pictures (cairo's, and LibreOffice's emoji from a colour-layer font such as Segoe UI
   Emoji), for a font a form field may be written in, for some fonts for Indian scripts, for some
-  of cairo's fonts for Chinese, Japanese, Greek or Cyrillic letters, and for a font whose box
-  still says how big a letter only a redacted page showed was. It also tells you when a font still
-  holds the text a redacted page typed for a letter that a page you didn't box shows: a letter set
-  only inside text that stands for other text, or one that copies out as the text of a group of
-  letters that a redacted page typed first (a letter and its accent typed apart, the letters of a
-  script that joins them). Numbering again can't change that. It doesn't change how cairo splits
-  a font with many letters into subsets, by when each letter was first used, and doesn't tell you
-  of it: which letters share a subset can still depend on the letters the redacted pages used
-  first. Turning on **Save every page as a picture** rules these out (so does a box on every
-  page): every page is then a picture, and the fonts the pages used are emptied.
+  of cairo's fonts for Chinese, Japanese, Greek or Cyrillic letters, for a font whose box still
+  says how big a letter only a redacted page showed was, and for a TrueType font whose name tag
+  begins with DF or DLC (another PDF reader, MuPDF, would draw it differently under a new tag).
+  It also tells you when a font still holds the text a redacted page typed for a letter that a
+  page you didn't box shows: a letter set only inside text that stands for other text, or one
+  that copies out as the text of a group of letters that a redacted page typed first (a letter
+  and its accent typed apart, the letters of a script that joins them). Numbering again can't
+  change that. LibreOffice writes a font with more than 255 letters as several subsets of up to
+  255 letters, numbering the letters by when the whole PDF first used them. Usugami can't move a
+  letter from one subset to another, so where a redacted page may have shaped that split it tells
+  you of that too (not again where you redact the PDF it saved after telling you). Turning on
+  **Save every page as a picture** rules these out (so does a box on every page): every page is
+  then a picture, and the fonts the pages used are emptied. Left as it is, and not said: how
+  another app, cairo for one, splits a font into subsets; the name of a font Usugami cuts but
+  doesn't number again (cairo makes its six capital letters from the letters the font held, so
+  they can depend on a redacted page); and a font only redacted pages used, which is emptied but
+  can stay in the lists of fonts of the pages that stay. Where nearly all of a font's letters
+  were taken out and the font was numbered again, Poppler (one PDF reader) can also draw the
+  edge pixels of a few letters on the pages that stay with different anti-aliasing at some zoom
+  levels (seen at 250 and 300 dpi, not at 100, in a PDF from LibreOffice 24); the letters are the
+  same.
 - **What a box can't hide:** anything you didn't box, on any page. The length of a black bar from
   Find text is the length of the text under it, so a short name and a long one look different:
   turn on **Black out the whole line** where that matters, and every box is saved from edge to
-  edge of the page, with the other words on its line hidden too (along writing that runs down the
-  page, from the top edge to the bottom one, for a box you drew as for one Find text made; a box
-  on writing that runs both ways is saved both ways; where Usugami can't tell which way the
-  writing runs, as in a scan with no text, from left to right). A box from Find text is as tall
-  as the font says its letters are, so in writing with very tall or deep strokes (Urdu in
-  Nastaliq, Khmer, Tibetan) a stroke can reach out of the box: check such a box and draw a bigger
-  one where needed.
+  edge of the page, at its own thickness, with the other words on its line hidden too (along
+  writing that runs down the page, from the top edge to the bottom one, for a box you drew as for
+  one Find text made; a box on writing that runs both ways is saved both ways; where Usugami
+  can't tell which way the writing runs, as in a scan with no text, from left to right, so a box
+  along a column of such a scan still shows how long it is). A box from Find text is as tall as
+  the font says its letters are, so in writing with very tall or deep strokes (Urdu in Nastaliq,
+  Khmer, Tibetan) a stroke can reach out of the box: check such a box and draw a bigger one where
+  needed.
 - **Your original file isn't changed.** Redact PDF saves a new PDF. Share that one, and delete the
   original yourself if nobody should find it.
 - **Find text** finds text the PDF stores as text, and what comments say (a comment that has it

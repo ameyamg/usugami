@@ -6,6 +6,8 @@ All notable changes to Usugami are listed here. The format is based on
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-11
+
 ### Added
 
 - **PDF to EPUB and PDF to Word keep web links.** A PDF's link to a web page, an e-mail address or
@@ -73,10 +75,7 @@ All notable changes to Usugami are listed here. The format is based on
   cairo's copies of them. The glyphs, names and numbers of these fonts are made again too, so two
   versions of a PDF that differ only on the redacted page give the same font, and the font number
   LibreOffice gives each Type 1 font, which its document decides, is left out. The pages that stay
-  look and copy out exactly as before; only the bytes of their text change. Not changed, and not
-  said: cairo writes a font with many letters as several subsets, by when each letter was first
-  used over the whole PDF; which letters share a subset is cairo's own doing and can still
-  depend on the letters the redacted pages used first.
+  look and copy out exactly as before; only the bytes of their text change.
   - **What Redact PDF says now.** A font whose box still says how big a letter only a redacted
     page showed was (seen in PDFs that pdftocairo made from LibreOffice 24.2 documents) is left as
     it is and counted, also where 4.1.0 numbered it again. Redact PDF also says so for a font,
@@ -88,6 +87,31 @@ All notable changes to Usugami are listed here. The format is based on
     tell: the order in which the document first used its letters, the text a letter copies out as,
     and the size of its largest letter. Its remedy is the same: redact the PDF again with **Save
     every page as a picture** turned on.
+  - **A font LibreOffice wrote as several subsets.** LibreOffice writes a font with more than 255
+    letters as several subsets, each of 255 letters but the last, and numbers the letters by when
+    the whole PDF first used them, so which letters share a subset depends on every page. Redact
+    PDF can't move a letter from one subset to another, so it now tells you, with the message
+    above and the same remedy, where a redacted page was the first to show one of the font's
+    letters, on or before the page where the second to last subset got its last letter, and pages
+    that stay show at least two of its subsets. It says nothing where that page comes later (a
+    redacted last page, say), where Usugami can't read the text of a subset, for a font whose
+    letters take two bytes each (a Type 0 font), or for a font that another app splits some other
+    way: it counts a font only where every subset but the last holds exactly 255 letters, one after
+    the other in the order they were first shown. For the same reason it says nothing again for a
+    PDF that Redact PDF saved and you redact once more, where the first run took letters out of
+    a subset before the last: it told you the first time. Two LibreOffice PDFs joined by Merge PDF
+    can set it off though no page shaped the split, if both hold a face of one name, the first holds
+    exactly 255 letters of it, and a redacted page of the first PDF was the first to show one of
+    them.
+  - **A font's list for copying text is written in one form.** Where letters went from a font's
+    list for copying text, and nothing but blank space stands between its parts, Redact PDF now
+    writes the list again in one form that depends only on the letters left: parts of one kind
+    that follow each other are joined, a hundred entries to a part at most, and no blank line is
+    left where a whole part went. Before, the parts kept the sizes they had, so two versions of a
+    PDF that differ only on the redacted page could give different lists. What copies out is
+    unchanged, and a list that lost no letter stays as it was. Where something else stands between
+    two parts, each part that lost letters is written by itself and one that lost none stays as it
+    was.
   - **Left as it is, and said:** a font a form field may be written in; a font with no space in
     its list whose letters differ in width, where the pages that stay show fewer than its first 32
     letters one after the other before a redacted page shows any; a real Type 1 font (older
@@ -95,6 +119,32 @@ All notable changes to Usugami are listed here. The format is based on
     shape cairo writes; Type 3 fonts other than those emoji pictures, such as cairo's and
     LibreOffice's emoji from a colour-layer font (Segoe UI Emoji); and some fonts for Indian
     scripts.
+  - **Left as it is, and not said:** how an app other than LibreOffice splits a font into subsets,
+    cairo included; the name of a font Redact PDF cuts but doesn't number again, with the six
+    capital letters before it, which cairo makes from the letters the font held, so that name can
+    still depend on the letters of a redacted page; a font only redacted pages used, which is
+    emptied but stays, as a plain Helvetica, in the lists of fonts of the pages that stay, where
+    they list it; and, in one PDF reader (Poppler), a few letters of a page that stays drawn with
+    different anti-aliasing on their edges at some zoom levels (seen in a PDF from LibreOffice 24,
+    at 250 and 300 dpi and not at 100), where nearly all of a font's letters were taken out and
+    the font was numbered again. The letters are the same.
+- **Build tools updated; nothing changes in the apps.** Usugami is now built with Kotlin 2.4 (it was
+  2.2), the Android Gradle plugin 9.5 (9.2) and Gradle 9.9 (9.4), and uses kotlinx.coroutines 1.11
+  (1.10). Usugami, the edition with Google's text recognition, also uses version 19.0.2 of that
+  library (it was 19.0.1), version 16.0.2 of its Devanagari model (it was 16.0.1) and two small
+  libraries of Google's that come with them: the common part of text recognition, 19.1.1 (it was
+  19.1.0), and Play services' basement library, 18.9.0 (it was 18.4.0). The screens, the tools, the
+  permissions and the components the three apps declare are the same as before, and so are the
+  libraries inside them apart from these versions. About → Open-source licenses names the new
+  versions, and in Usugami it also lists five more components that Google's notices now name.
+  - **Sizes of the release builds, before and after** (unsigned, so a signed APK is a little
+    bigger): Usugami 19.49 and 19.49 MB, Usugami Lite 5.06 and 5.05 MB, Usugami OCR 16.38 and
+    16.36 MB. Usugami OCR's app bundle for Google Play went from 20.42 to 20.60 MB: the extra
+    0.18 MB is a longer map of the program's renamed parts that Google Play keeps to read crash
+    reports, and it isn't sent to phones.
+  - **Still the same file wherever it is built:** Usugami Lite and Usugami OCR, built in two
+    different folders and with two versions of Java (17 and 25), came out the same byte for byte,
+    as F-Droid needs. F-Droid's own check against the released file runs on GitHub after the tag.
 
 ### Fixed
 
@@ -131,6 +181,58 @@ All notable changes to Usugami are listed here. The format is based on
     comments and form fields left out missed that page, and a page with nothing on it but comments
     or form fields was taken for an empty page. They count it now.
   - A PDF whose list is in order is read and written exactly as before.
+- **Redact PDF no longer changes how MuPDF draws the pages that stay.** When Redact PDF numbers a
+  TrueType font again it gives the font a new name tag, six capital letters before its name, and
+  about one tag in 650 began with DF or DLC. MuPDF, a PDF reader other apps are built on, takes a
+  font with such a tag for a DynaLab font and draws it with the font's own hinting, so in many
+  fonts the letters on the pages that stay came out with edges a few thousandths of a letter's
+  height different, in MuPDF only (Poppler, PDFium, PDFBox and pdf.js drew them as before). A new
+  tag never begins with DF or DLC now. And a TrueType font whose old tag begins so is left as it
+  is, since MuPDF drew it with the hinting and would draw it without under another tag; it is
+  counted for the message where it told something before. A font whose real name MuPDF takes for
+  a DynaLab font (DFKai-SB, say) is renumbered as any other: with a new tag it still is one. This
+  was so in 4.1.0 too.
+- **One damaged comment, stamp or form field** no longer costs a tool the whole PDF. In some PDFs
+  one of them holds a value that is not what the PDF rules ask for: its place on the page, the box
+  of its look or a form field's list of parts is no list (a number or a name, say), a text field's
+  alignment is a name where a number belongs, or a drop-down's or list's value is a list of names
+  instead of text. PDFBox, which Usugami reads PDFs with, gave up on the whole PDF at such a
+  value. Now only that comment or field is passed over (not drawn, not baked), and everything
+  else is treated as before:
+  - **Redact PDF** put such a PDF away as soon as it was opened (unless the damaged one was a
+    comment with no look of its own), with "Couldn't open that PDF. It may be damaged or
+    unsupported.", because its preview could not be made, so nothing could be boxed. Its preview
+    and saved pictures now draw every comment, stamp and field but the damaged
+    one, and Find text works. It was a failure, not a leak: Redact PDF removes the comments and
+    fields of a redacted page itself, entry by entry, so nothing of a redacted page stays in the
+    saved PDF because of such an annotation (checked on a PDF whose damaged comments and fields
+    held words, for a boxed page and for every page as a picture).
+  - **Pages per sheet** failed for the whole PDF. **The reader, PDF to images or text (its
+    pictures) and the previews of the other tools** showed such a PDF with none of its comments
+    and form fields. They draw all but the damaged one now.
+  - **Flatten PDF** failed for the whole PDF, with the message for any failure ("Couldn't process
+    this PDF. Check the file and free storage."), also where a widget's place had fewer than four
+    numbers or its look's matrix was all zeros. A damaged comment or widget is now left out (nothing
+    of it is baked), a form field whose list of parts is damaged leaves the form and its widget is
+    baked like a comment, and everything else is baked as before.
+  - **Annotate PDF and Sign PDF** failed for the whole PDF as they saved, on a page you had placed
+    something on, when a comment or field on it had a place that is a number or a name (even with
+    no look); and, where something lay under what you placed, when one under it had a look whose
+    box is no list, or the form had a field whose list of parts is a number. One with no readable
+    place is never under what you place, so it stays on the page as it was; one under it whose
+    look can't be used goes without being baked; the others under it are baked as before. They
+    were the only tools that failed for a comment with no look of its own and a damaged place.
+  - **Merge PDF and Reorganize PDF** failed for the whole PDF when two PDFs with a form were joined
+    and either held a form field PDFBox can't read (its list of parts is a number) or, in a PDF
+    already in the joined file (the first of a merge, say, or the PDF you reorganize), a form
+    field with no name. They also failed, for a form that asks viewers to draw its fields, when
+    one of its fields could not be drawn (a place or a look box that is no list, an alignment that
+    is a name, a value that is a list of names, a check box whose look is empty). A field PDFBox
+    can't read is now left out of the joined PDF's form, and its widget stays on its page as a
+    comment no field owns; the PDF you reorganize keeps its own, and only the PDFs added to it
+    lose theirs. A field with no name stays where it was, with no name. A form that asks viewers to
+    draw its fields is joined without asking where PDFBox can't draw one of its fields, and the
+    joined PDF's form asks again; a form that lists no fields of its own isn't tried this way.
 
 ## [4.1.0] - 2026-12-09
 
@@ -1756,7 +1858,8 @@ Private test build, named PDFer (package `com.nathan.pdfer`), not published.
 - Open, Share, Save to Downloads, or Save as… to any folder.
 - No internet permission: nothing is uploaded.
 
-[Unreleased]: https://github.com/Nath-Goa/usugami/compare/v4.1.0...HEAD
+[Unreleased]: https://github.com/Nath-Goa/usugami/compare/v4.2.0...HEAD
+[4.2.0]: https://github.com/Nath-Goa/usugami/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/Nath-Goa/usugami/compare/v4.0.3...v4.1.0
 [4.0.3]: https://github.com/Nath-Goa/usugami/compare/v4.0.2...v4.0.3
 [4.0.2]: https://github.com/Nath-Goa/usugami/compare/v4.0.1...v4.0.2
